@@ -6,20 +6,30 @@ const API_BASE = 'http://127.0.0.1:3000';
 // chrome.storage.session (survives worker restarts, cleared when browser closes).
 let mediaStreams = new Map(); // tabId -> Array of captured media objects
 
+let mediaLoadedPromise = null;
 async function loadMedia() {
-  try {
-    const stored = await chrome.storage.session.get('mediaStreams');
-    if (stored.mediaStreams) mediaStreams = new Map(stored.mediaStreams);
-  } catch {}
+  if (mediaLoadedPromise) return mediaLoadedPromise;
+  mediaLoadedPromise = (async () => {
+    try {
+      const stored = await chrome.storage.session.get('mediaStreams');
+      // Merge instead of replacing the Map: captures that landed while the
+      // async storage read was in flight live in the current Map and used to
+      // be thrown away when it was reassigned.
+      if (Array.isArray(stored.mediaStreams)) {
+        for (const [tabId, items] of stored.mediaStreams) {
+          if (!mediaStreams.has(tabId)) mediaStreams.set(tabId, items);
+        }
+      }
+    } catch {}
+  })();
+  return mediaLoadedPromise;
 }
 
-let saveTimer = null;
 function saveMedia() {
-  // Debounced persistence — avoids a storage write on every single request
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    chrome.storage.session.set({ mediaStreams: Array.from(mediaStreams.entries()) }).catch(() => {});
-  }, 300);
+  // Persist immediately: MV3 can kill the worker before a debounce timer fires.
+  chrome.storage.session
+    .set({ mediaStreams: Array.from(mediaStreams.entries()) })
+    .catch(() => {});
 }
 
 loadMedia();
@@ -66,12 +76,31 @@ async function getCookiesForUrl(url) {
     }
   });
   cookieCache.set(host, { value, ts: Date.now() });
-  // Cap the cache to avoid unbounded growth under heavy browsing.
-  if (cookieCache.size > 200) {
-    const oldest = [...cookieCache.entries()].sort((a, b) => a[1].ts - b[1].ts);
-    cookieCache.delete(oldest[0][0]);
+  // Cap the cache to avoid unbounded growth under heavy browsing. Map preserves
+  // insertion order, so the oldest key is always first — O(1) eviction.
+  while (cookieCache.size > 200) {
+    cookieCache.delete(cookieCache.keys().next().value);
   }
   return value;
+}
+
+// Generic CDN/player filenames carry no real title information. Treat them
+// as absent so the content script falls back to the page title instead of
+// naming every download "index" / "master_854x480" / "_TPL_av1".
+function isGenericMediaName(name) {
+  const base = String(name || '')
+    .replace(/^.*[\\/]/, '')
+    .replace(/\.(m3u8|mp4|webm|mkv|mov|ts|avi|m4v|m4s)(?:\.\w+)*$/i, '')
+    .trim();
+  if (base.length < 3) return true;
+  if (/^[_\-.\d]+$/.test(base) || /^_/.test(base)) return true;
+  const stripped = base
+    .replace(/_TPL_[\w.-]*/gi, '')
+    .replace(/(?:index|master|playlist|manifest|stream|video|media|main|output|out|source|file|download|chunklist|prog_index|rendition|auto)/gi, '')
+    .replace(/\b(?:av1|vp9|hevc|h\.?26[45]|x26[45]|mp4|m3u8|ts|hd|sd|fhd|uhd|hdr|sdr|aac|opus|dash|hls)\b/gi, '')
+    .replace(/\d{2,4}x\d{2,4}|\d{2,4}p?/gi, '')
+    .replace(/[^a-z0-9]/gi, '');
+  return stripped.length < 3;
 }
 
 function extractCleanFilename(rawUrl, headers = {}) {
@@ -81,6 +110,7 @@ function extractCleanFilename(rawUrl, headers = {}) {
     name = decodeURIComponent(name).replace(/[<>:"/\\|?*]/g, '_');
     if (name.includes('?')) name = name.split('?')[0];
     if (name && name.length > 5 && /\.(mp4|webm|mkv|m3u8|ts|mov)$/i.test(name)) {
+      if (isGenericMediaName(name)) return null;
       return name;
     }
   } catch {}
@@ -89,40 +119,51 @@ function extractCleanFilename(rawUrl, headers = {}) {
 
 // Probes raw direct video (MP4/MKV/WebM) headers for true file size and filename
 async function probeMediaInfo(url, referer) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    // Timeout fix: abort hung HEAD probes after 5s so detection never stalls
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(url, {
       method: 'HEAD',
       headers: { Referer: referer || url },
       signal: controller.signal
     });
-    clearTimeout(timer);
+    if (!res.ok) {
+      return { size: null, sizeFormatted: 'Live Stream / Dynamic', serverName: null };
+    }
 
-    const size = res.headers.get('content-length');
+    const sizeHeader = res.headers.get('content-length');
+    const parsedSize = sizeHeader != null && sizeHeader !== '' ? Number(sizeHeader) : NaN;
+    const size = Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : null;
     const disp = res.headers.get('content-disposition');
     let name = null;
 
     if (disp) {
       const match = disp.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-      if (match) name = decodeURIComponent(match[1].trim());
+      if (match) {
+        try { name = decodeURIComponent(match[1].trim()); }
+        catch { name = match[1].trim(); }
+      }
     }
 
     return {
-      size: size ? Number(size) : null,
-      sizeFormatted: formatBytes(size),
+      size,
+      sizeFormatted: size != null ? formatBytes(size) : 'Unknown Size',
       serverName: name
     };
   } catch {
     return { size: null, sizeFormatted: 'Live Stream / Dynamic', serverName: null };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 // Parse Master M3U8 playlist with full resolution, bandwidth, and codec data
 async function parseM3U8Resolutions(masterUrl, referer) {
   try {
-    const res = await fetch(masterUrl, { headers: { Referer: referer || masterUrl } });
+    const res = await fetch(masterUrl, {
+      headers: { Referer: referer || masterUrl },
+      signal: AbortSignal.timeout(8000)
+    });
     if (!res.ok) return [{ quality: 'Auto / Adaptive', resolution: 'Master', sizeFormatted: 'HLS Stream', url: masterUrl }];
     const text = await res.text();
 
@@ -180,6 +221,7 @@ async function parseM3U8Resolutions(masterUrl, referer) {
 // Intercept Media Requests
 chrome.webRequest.onHeadersReceived.addListener(
   async (details) => {
+    try {
     if (!details.url || details.tabId < 0) return;
     const url = details.url;
 
@@ -203,7 +245,18 @@ chrome.webRequest.onHeadersReceived.addListener(
       if (!mediaStreams.has(tabId)) mediaStreams.set(tabId, []);
 
       const list = mediaStreams.get(tabId);
+      // Collapse HLS trees into one entry: a player fetches the master
+      // playlist AND each variant it lists. Variants are already exposed as
+      // download rows under the master item, so capturing them again as
+      // separate media produced duplicate rows (master_854x480, master_Master,
+      // master_Master (1)). If this URL is a variant of an existing master,
+      // ignore it.
       if (list.some(item => item.rawUrl === url)) return;
+      const isVariantOfKnownMaster = list.some(
+        item => item.isHls && Array.isArray(item.qualities) &&
+          item.rawUrl !== url && item.qualities.some(q => q.url === url)
+      );
+      if (isVariantOfKnownMaster) return;
 
       const isHls = isM3U8 || isHlsHeader;
       const referer = details.initiator || url;
@@ -227,7 +280,22 @@ chrome.webRequest.onHeadersReceived.addListener(
         }];
       }
 
-      const cleanName = probed.serverName || extractCleanFilename(url) || null;
+      // If the true master playlist arrives after its variants were already
+      // captured (player fetch order varies), remove those standalone variants
+      // now that they're represented under the master entry.
+      if (isHls && qualities.length > 1) {
+        const variantUrls = new Set(qualities.map(q => q.url).filter(u => u !== url));
+        if (variantUrls.size > 0) {
+          for (let i = list.length - 1; i >= 0; i--) {
+            if (variantUrls.has(list[i].rawUrl)) list.splice(i, 1);
+          }
+        }
+      }
+
+      const serverProvidedName = probed.serverName && !isGenericMediaName(probed.serverName)
+        ? probed.serverName
+        : null;
+      const cleanName = serverProvidedName || extractCleanFilename(url) || null;
 
       const mediaItem = {
         id: `media-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -242,10 +310,18 @@ chrome.webRequest.onHeadersReceived.addListener(
 
       chrome.tabs.sendMessage(tabId, { type: 'LSDM_MEDIA_DETECTED', media: list }).catch(() => {});
     }
+    } catch (error) {
+      console.warn('[LSDM] media detection error:', error?.message || error);
+    }
   },
   { urls: ['<all_urls>'] },
   ['responseHeaders']
 );
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (!mediaStreams.delete(tabId)) return;
+  saveMedia();
+});
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
@@ -263,71 +339,9 @@ chrome.storage.local.get('autoCapture').then(({ autoCapture }) => {
   if (typeof autoCapture === 'boolean') autoCaptureEnabled = autoCapture;
 });
 
-// Replay fix: when the browser starts, Chrome AUTO-RESUMES every interrupted
-// download from the previous session, firing onCreated for each one (100+
-// with a big test history). The extension then cancelled each and re-posted
-// ALL of them to LSDM as fresh tasks. We now remember every URL already sent
-// to LSDM (persisted in chrome.storage.local, survives worker restarts and
-// browser restarts) and skip duplicates.
-let sentUrls = new Map(); // url -> timestamp of last send
-let sentUrlsLoaded = false;
-let sentUrlsLoadPromise = null;
+const fallbackUrls = new Set();
 
-// MUST be awaited before any onCreated dedup check: at browser startup Chrome
-// replays every interrupted download and fires onCreated IMMEDIATELY, before
-// async storage read finishes. Without this gate, sentUrls is still empty and
-// every replayed download spawns a duplicate LSDM task (the "825 gdrive_*.bin
-// fetch failed" storm).
-async function ensureSentUrlsLoaded() {
-  if (sentUrlsLoaded) return;
-  if (!sentUrlsLoadPromise) sentUrlsLoadPromise = loadSentUrls();
-  await sentUrlsLoadPromise;
-}
-
-async function loadSentUrls() {
-  try {
-    const stored = await chrome.storage.local.get('sentDownloadUrls');
-    if (Array.isArray(stored.sentDownloadUrls)) {
-      sentUrls = new Map(stored.sentDownloadUrls);
-      // Prune entries older than 7 days so the list can't grow forever
-      const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-      for (const [u, ts] of sentUrls) {
-        if (ts < cutoff) sentUrls.delete(u);
-      }
-    }
-  } catch {}
-  sentUrlsLoaded = true;
-}
-
-let saveSentTimer = null;
-function markSent(url) {
-  // CRITICAL: set the timestamp first so a size overflow below never drops
-  // a URL we just marked. A fresh click 5 seconds ago should never disappear
-  // because the cap was reached via a different tab.
-  sentUrls.set(url, Date.now());
-  // Memory cap. Two-tier policy: a URL is only eligible for eviction if BOTH
-  // (a) it's older than 24h AND (b) we're above 1000 entries. This keeps
-  // recent activity for the 7-day dedup window while still bounding memory.
-  if (sentUrls.size > 1000) {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    const droppable = [...sentUrls.entries()]
-      .filter(([, ts]) => ts < cutoff)
-      .sort((a, b) => a[1] - b[1]);
-    const overflow = sentUrls.size - 1000;
-    for (let i = 0; i < Math.min(overflow, droppable.length); i++) {
-      sentUrls.delete(droppable[i][0]);
-    }
-  }
-  clearTimeout(saveSentTimer);
-  saveSentTimer = setTimeout(() => {
-    chrome.storage.local.set({ sentDownloadUrls: Array.from(sentUrls.entries()) }).catch(() => {});
-  }, 500);
-}
-
-// Track gids we've already cancelled from prior sessions so we NEVER
-// re-capture them on browser restart — this is the core fix for the
-// "3000 failed downloads" storm.
-let cancelledGids = new Set();
+let cancelledGids = new Map(); // Chrome download id -> timestamp
 let gidsLoaded = false;
 let gidsLoadPromise = null;
 
@@ -341,11 +355,17 @@ async function loadCancelledGids() {
   try {
     const stored = await chrome.storage.local.get('cancelledDownloadGids');
     if (Array.isArray(stored.cancelledDownloadGids)) {
-      cancelledGids = new Set(stored.cancelledDownloadGids);
-      // Prune entries older than 14 days
+      const now = Date.now();
+      const entries = stored.cancelledDownloadGids.map((entry) => {
+        const [rawId, rawTimestamp] = Array.isArray(entry) ? entry : [entry, now];
+        const numericId = Number(rawId);
+        const id = Number.isSafeInteger(numericId) ? numericId : rawId;
+        return [id, Number(rawTimestamp) || now];
+      });
+      cancelledGids = new Map(entries);
       const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
       for (const [id, ts] of cancelledGids) {
-        if (ts < cutoff) cancelledGids.delete(id);
+        if (!Number.isFinite(ts) || ts < cutoff) cancelledGids.delete(id);
       }
     }
   } catch {}
@@ -354,24 +374,24 @@ async function loadCancelledGids() {
 
 let saveGidsTimer = null;
 function markGidCancelled(gid) {
-  cancelledGids.add(gid);
-  // Cap at 5000 entries
+  cancelledGids.set(gid, Date.now());
   if (cancelledGids.size > 5000) {
     const cutoff = Date.now() - 3 * 24 * 60 * 60 * 1000;
     for (const [id, ts] of cancelledGids) {
       if (ts < cutoff) cancelledGids.delete(id);
+    }
+    while (cancelledGids.size > 5000) {
+      cancelledGids.delete(cancelledGids.keys().next().value);
     }
   }
   clearTimeout(saveGidsTimer);
   saveGidsTimer = setTimeout(() => {
     chrome.storage.local.set({
       cancelledDownloadGids: Array.from(cancelledGids.entries()),
-      sentDownloadUrls: Array.from(sentUrls.entries())
     }).catch(() => {});
   }, 500);
 }
 
-loadSentUrls();
 loadCancelledGids();
 
 chrome.downloads.onCreated.addListener(async (downloadItem) => {
@@ -379,14 +399,10 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
   const url = downloadItem?.finalUrl || downloadItem?.url;
   if (!url) return;
 
-  // 3000-failed-files FIX: Skip any download that Chrome already reports as
-  // interrupted/cancelled at creation time — these are old failed downloads
-  // from prior sessions being replayed on browser restart. Never capture them.
-  if (downloadItem.state === 'interrupted' || downloadItem.state === 'cancelled') {
-    // Still cancel so Chrome doesn't sit there retrying them forever
-    await chrome.downloads.cancel(downloadItem.id).catch(() => {});
-    await chrome.downloads.removeFile(downloadItem.id).catch(() => {});
-    await chrome.downloads.erase({ id: downloadItem.id }).catch(() => {});
+  if (downloadItem.state === 'interrupted' || downloadItem.state === 'cancelled') return;
+  if (fallbackUrls.has(downloadItem.url) || fallbackUrls.has(downloadItem.finalUrl)) {
+    fallbackUrls.delete(downloadItem.url);
+    fallbackUrls.delete(downloadItem.finalUrl);
     return;
   }
 
@@ -400,10 +416,7 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
     return;
   }
 
-  // Wait for the dedup history before checking anything — see ensureSentUrlsLoaded()
-  await ensureSentUrlsLoaded();
-
-  // Never capture our own API traffic or non-http sources (blob:, data:, etc.)
+  // The server performs active-task URL deduplication and returns its existing ID.
   if (!/^https?:\/\//i.test(url)) return;
   if (/127\.0\.0\.1:3000|localhost:3000/i.test(url)) return;
 
@@ -411,86 +424,73 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
   const size = downloadItem.totalBytes || 0;
   if (size > 0 && size < 100 * 1024) return;
 
-  // Dedup: this URL was already handed to LSDM (covers Chrome's startup
-  // re-download storm and repeated clicks on the same link)
-  if (sentUrls.has(url)) {
-    // Still cancel Chrome's duplicate native download so the user doesn't get
-    // a second local copy — but do NOT create another LSDM task.
-    await chrome.downloads.cancel(downloadItem.id).catch(() => {});
-    await chrome.downloads.removeFile(downloadItem.id).catch(() => {});
-    await chrome.downloads.erase({ id: downloadItem.id }).catch(() => {});
-    return;
-  }
-
   try {
-    // Cancel Chrome's native download so LSDM takes over exclusively
-    await chrome.downloads.cancel(downloadItem.id).catch(() => {});
-
+    // Ask LSDM first. Only cancel Chrome's copy once the server has accepted
+    // (or already has) the task, so an offline LSDM never kills the download.
     const cookieStr = await getCookiesForUrl(url);
     const referer = downloadItem.referrer || url;
-
-    await fetch(`${API_BASE}/api/download`, {
+    const baseName = String(downloadItem.filename || '').split(/[\\\\/]/).pop();
+    const response = await fetch(`${API_BASE}/api/download`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         url,
-        // Don't send "download" as name for Drive links — server resolves the real one
-        fileName: (downloadItem.filename && downloadItem.filename !== 'download')
-          ? downloadItem.filename.split(/[\\/]/).pop()
-          : undefined,
+        fileName: baseName && baseName !== 'download' ? baseName : undefined,
         category: 'General',
         headers: { Referer: referer, cookie: cookieStr }
       })
     });
+    const result = await response.json().catch(() => ({}));
+    const accepted = response.ok && Boolean(result.id);
+    const alreadyActive = response.status === 409 && Boolean(result.existingId);
+    if (!accepted && !alreadyActive) {
+      throw new Error(result.error || `LSDM rejected the download (HTTP ${response.status})`);
+    }
 
-    // Remember this URL so startup re-downloads don't spawn LSDM tasks again
-    markSent(url);
-    // Also mark the download ID so we never re-capture it on restart
+    await chrome.downloads.cancel(downloadItem.id).catch(() => {});
     markGidCancelled(downloadItem.id);
-
-    // Clean up Chrome's download record completely — no trace left
     await chrome.downloads.removeFile(downloadItem.id).catch(() => {});
     await chrome.downloads.erase({ id: downloadItem.id }).catch(() => {});
 
-    // Show a badge on the extension icon so the user knows capture happened.
-    // Counter-style: each pending add increments so the user sees N↓.
-    let pending = 0;
-    try {
-      const cur = await chrome.action.getBadgeText({});
-      pending = parseInt(cur, 10) || 0;
-    } catch {}
-    pending += 1;
-    chrome.action.setBadgeText({ text: pending > 9 ? '9+' : String(pending) });
-    chrome.action.setBadgeBackgroundColor({ color: '#22e8ff' });
-    // Cap at 8s so a long queue doesn't leave the badge stuck. Tested in
-    // MV3: the text clear is fire-and-forget even after worker eviction.
+    pendingBadge += 1;
+    renderBadge();
     setTimeout(() => {
-      pending = Math.max(0, pending - 1);
-      chrome.action.setBadgeText({ text: pending > 0 ? (pending > 9 ? '9+' : String(pending)) : '' });
+      pendingBadge = Math.max(0, pendingBadge - 1);
+      renderBadge();
     }, 8000);
-  } catch {
-    // LSDM offline — re-download natively as fallback so user never loses the file
-    try { chrome.downloads.download({ url }); } catch {}
-  } finally {
-    markSent(url);
+  } catch (error) {
+    // Native download was never cancelled — let Chrome keep going.
+    console.warn('[LSDM] handoff failed; leaving browser download intact:', error?.message || error);
   }
 });
 
+let pendingBadge = 0;
+function renderBadge() {
+  chrome.action
+    .setBadgeText({ text: pendingBadge > 9 ? '9+' : pendingBadge > 0 ? String(pendingBadge) : '' })
+    .catch(() => {});
+  if (pendingBadge > 0) {
+    chrome.action.setBadgeBackgroundColor({ color: '#22e8ff' }).catch(() => {});
+  }
+}
+
 chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
+  if (!req || typeof req !== 'object') return false;
+  // Only our own extension's content scripts / pages may drive the worker.
+  if (sender?.id && sender.id !== chrome.runtime.id) return false;
+
   if (req.type === 'GET_TAB_MEDIA') {
-    const tabId = req.tabId || sender.tab?.id;
-    // Read fresh from storage in case another worker instance wrote it
+    const tabId = req.tabId ?? sender.tab?.id;
     loadMedia().then(() => {
       sendResponse({ media: mediaStreams.get(tabId) || [] });
     });
     return true;
-    // Falling through to media-detected message handling below
   } else if (req.type === 'POPUP_OPENED') {
     // User explicitly opened the popup — they've seen the captures, so
     // clear the badge so it doesn't keep nagging across sessions.
-    chrome.action.setBadgeText({ text: '' }).catch(() => {});
+    pendingBadge = 0;
+    renderBadge();
     return false;
-  // In extension/background.js -> update START_MEDIA_DOWNLOAD handler:
   } else if (req.type === 'START_MEDIA_DOWNLOAD') {
     (async () => {
       const cookieStr = await getCookiesForUrl(req.url);
@@ -501,7 +501,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
 
       const endpoint = req.isHls ? `${API_BASE}/api/hls/download` : `${API_BASE}/api/download`;
 
-      await fetch(endpoint, {
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -511,11 +511,18 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           headers
         })
       });
-      // Mark as sent so the auto-capture interceptor doesn't create a
-      // duplicate task if the browser also starts a native download for it
-      markSent(req.url);
-      sendResponse({ ok: true });
-    })();
+      const result = await response.json().catch(() => ({}));
+      if (response.status === 409 && result.existingId) {
+        sendResponse({ ok: true, id: result.existingId, existing: true });
+        return;
+      }
+      if (!response.ok || !result.id) {
+        throw new Error(result.error || `LSDM rejected the download (HTTP ${response.status})`);
+      }
+      sendResponse({ ok: true, id: result.id });
+    })().catch((error) => {
+      sendResponse({ ok: false, error: error?.message || String(error) });
+    });
     return true;
   }
 });

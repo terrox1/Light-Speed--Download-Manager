@@ -1,5 +1,5 @@
 # install-aria2.ps1
-# Attempts to download the latest aria2 Windows release, extract to tools\aria2, and start aria2 with RPC enabled.
+# Attempts to download the latest aria2 Windows release, extract to tools\aria2. The app starts the authenticated daemon.
 # Run from the project root in PowerShell (no admin required for local tools folder).
 
 $ErrorActionPreference = 'Stop'
@@ -66,40 +66,6 @@ if ($existingAriaExe) {
   $ariaPath = $ariaExe.FullName
 }
 
-Write-Host "Starting aria2 with RPC enabled..."
-Write-Host "aria2 path: $ariaPath"
-
-if (Test-Aria2Alive -Port $RpcPort) {
-  Write-Host ""
-  Write-Host "An aria2 RPC endpoint is already responding on port $RpcPort - likely LSDM's daemon." -ForegroundColor Yellow
-  Write-Host "Skipping second instance to avoid an infinite PORT-already-bound restart loop." -ForegroundColor Yellow
-  Write-Host "If you really want to swap daemons, close LSDM first (or 'aria2.shutdown' via RPC), then re-run this script."
-  exit 0
-}
-
-# Launch through the supervisor script in a new window. Unlike a plain fire-and-forget
-# process, this logs all aria2 output to tools\aria2\logs\aria2.log and automatically
-# restarts aria2 if it crashes or gets killed (e.g. by antivirus) instead of the window
-# just silently closing with no explanation.
-$supervisorPath = Join-Path -Path $PSScriptRoot -ChildPath 'run-aria2.ps1'
-if (-Not (Test-Path $supervisorPath)) {
-  $supervisorPath = Join-Path -Path $toolsDir -ChildPath 'run-aria2.ps1'
-}
-
-if (Test-Path $supervisorPath) {
-  Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoExit', '-ExecutionPolicy', 'Bypass', '-File', "`"$supervisorPath`"", '-AriaPath', "`"$ariaPath`"")
-  Write-Host "aria2 started under the supervisor (separate window)."
-  Write-Host "If it keeps closing, that window will now show you why instead of just vanishing -"
-  Write-Host "also check: $(Join-Path (Split-Path $ariaPath) 'logs\aria2.log')"
-} else {
-  Write-Host "Could not find run-aria2.ps1 next to this script - falling back to a plain launch (no crash logging)." -ForegroundColor Yellow
-  $rpcArgs = @('--enable-rpc', '--rpc-listen-all=false', '--rpc-allow-origin-all', '--rpc-listen-port=6800', '--max-concurrent-downloads=16', '--split=64', '--max-connection-per-server=16', '--min-split-size=1M', '--optimize-concurrent-downloads=true', '--lowest-speed-limit=0', '--max-overall-download-limit=0', '--max-download-limit=0')
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $ariaPath
-  $psi.Arguments = $rpcArgs -join ' '
-  $psi.WorkingDirectory = Split-Path $ariaPath
-  $psi.UseShellExecute = $true
-  [System.Diagnostics.Process]::Start($psi) | Out-Null
-}
-
-Write-Host "You can now start the LSDM server (npm start) and open /ariang to monitor downloads."
+Write-Host "aria2 is ready at: $ariaPath"
+Write-Host "LSDM will launch and authenticate its own aria2 daemon when the app starts."
+Write-Host "Do not start a separate aria2 process on RPC port $RpcPort."

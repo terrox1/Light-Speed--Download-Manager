@@ -1,6 +1,7 @@
 # --- Personal files / downloaded content (NEVER commit) ---
 downloads/
 *.log
+aria2.session
 *.aria2
 config.json
 

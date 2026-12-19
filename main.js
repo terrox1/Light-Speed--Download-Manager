@@ -1,7 +1,7 @@
 // main.js
 const { app, BrowserWindow, Tray, Menu, ipcMain, clipboard, shell, dialog, Notification, nativeImage } = require('electron');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const crypto = require('crypto');
 
@@ -46,8 +46,31 @@ let tray = null;
 let ariaProcess = null;
 let lastClipboardText = '';
 let clipboardWatcher = null;
+let windowIpcRegistered = false;
+let shutdownStarted = false;
+let ariaRestartAttempts = 0;
+let ariaRestartTimer = null;
 
 const ARIA_PORT = 6800;
+const APP_ORIGIN = `http://127.0.0.1:${SERVER_PORT}`;
+
+function hardenWebContents(win) {
+  if (!win?.webContents) return;
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (event, url) => {
+    try {
+      if (new URL(url).origin !== APP_ORIGIN) {
+        event.preventDefault();
+        if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+}
 
 // Auto-locate aria2c.exe inside tools directory.
 // Packaging-aware: electron-builder unpacks tools/ to app.asar.unpacked so the
@@ -66,7 +89,17 @@ function findAriaExecutable() {
     const found = scan(path.join(base, 'tools'));
     if (found) return found;
   }
-  return null;
+  try {
+    const locator = process.platform === 'win32' ? 'where.exe' : 'which';
+    const binary = process.platform === 'win32' ? 'aria2c.exe' : 'aria2c';
+    const resolved = execFileSync(locator, [binary], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).split(/\r?\n/)[0].trim();
+    return resolved || null;
+  } catch {
+    return null;
+  }
 
   function scan(dir) {
     if (!fs.existsSync(dir)) return null;
@@ -76,7 +109,10 @@ function findAriaExecutable() {
       if (fs.statSync(full).isDirectory()) {
         const found = scan(full);
         if (found) return found;
-      } else if (f.toLowerCase() === 'aria2c.exe') {
+      } else if (
+        (process.platform === 'win32' && f.toLowerCase() === 'aria2c.exe') ||
+        (process.platform !== 'win32' && f === 'aria2c')
+      ) {
         return full;
       }
     }
@@ -195,27 +231,47 @@ const args = [
 
   // Security: use the secret created before server.js was loaded so both sides
   // always authenticate the same daemon, including during startup recovery.
+  // aria2 only loads previously-saved downloads when --input-file is passed;
+  // --save-session by itself just writes the file. Passing the session back on
+  // startup is what actually restores unfinished downloads across restarts.
+  if (fs.existsSync(sessionPath) && fs.statSync(sessionPath).size > 0) {
+    args.push('--input-file=' + sessionPath);
+  }
+
   const rpcSecret = RPC_SECRET;
   args.push(`--rpc-secret=${rpcSecret}`);
 
-  ariaProcess = spawn(ariaPath, args, {
+  const proc = spawn(ariaPath, args, {
     cwd: ariaDir,
     windowsHide: true,
     env: { ...process.env, ARIA2_SECRET: rpcSecret },
   });
+  ariaProcess = proc;
 
   // Pass the same secret to the internal Express server
   process.env.ARIA2_SECRET = rpcSecret;
 
-  ariaProcess.stdout?.on('data', (d) => console.log(`[aria2] ${d}`));
-  ariaProcess.stderr?.on('data', (d) => console.error(`[aria2 ERROR] ${d}`));
+  proc.stdout?.on('data', (d) => console.log(`[aria2] ${d}`));
+  proc.stderr?.on('data', (d) => console.error(`[aria2 ERROR] ${d}`));
 
-  ariaProcess.on('error', (err) => {
+  proc.on('error', (err) => {
     console.error(`[lsdm] failed to start aria2c: ${err.message}. Executable: ${ariaPath}`);
   });
-  ariaProcess.on('exit', (code, signal) => {
+  proc.on('exit', (code, signal) => {
     console.error(`aria2c process exited with code ${code ?? 'null'}${signal ? ` (signal ${signal})` : ''}. Check ${logPath}`);
-    ariaProcess = null;
+    if (ariaProcess === proc) ariaProcess = null;
+    if (app.isQuitting || shutdownStarted || !app.isReady()) return;
+    if (ariaRestartAttempts >= 5) {
+      console.error('[lsdm] aria2 keeps exiting; giving up restart attempts.');
+      return;
+    }
+    ariaRestartAttempts += 1;
+    const delay = Math.min(15000, 1500 * 2 ** (ariaRestartAttempts - 1));
+    clearTimeout(ariaRestartTimer);
+    ariaRestartTimer = setTimeout(() => {
+      console.warn(`[lsdm] restarting aria2 after crash (attempt ${ariaRestartAttempts})`);
+      startAriaDaemon();
+    }, delay);
   });
 }
 
@@ -241,14 +297,19 @@ function createDownloadPrompt(url) {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
-      contextIsolation: true
+      contextIsolation: true,
+      sandbox: true
     }
   });
 
   promptWindow.setMenu(null); // Completely strips Electron menu bar
-  promptWindow.loadFile(path.join(__dirname, 'public', 'prompt.html'));
+  hardenWebContents(promptWindow);
+  // Load over HTTP from the local server instead of file://. A file:// page
+  // has an opaque `Origin: null`, which the server's CORS gate rejects, so
+  // every "Download Now" click failed with "Failed to fetch".
+  promptWindow.loadURL(`${APP_ORIGIN}/static/prompt.html`);
   promptWindow.webContents.on('did-finish-load', () => {
-    promptWindow.webContents.send('prompt:set-url', url);
+    promptWindow?.webContents.send('prompt:set-url', url);
   });
 
   promptWindow.on('closed', () => {
@@ -267,24 +328,29 @@ function createMainWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
-      contextIsolation: true
+      contextIsolation: true,
+      sandbox: true
     }
   });
 
-  // Titlebar controls. The max handler also pushes the new state back to the
-  // renderer so the titlebar glyph (▢ vs ❐) actually reflects what Windows
-  // thinks, not what the renderer last clicked.
-  ipcMain.on('window:minimize', () => mainWindow?.minimize());
-  ipcMain.on('window:maximize', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMaximized()) mainWindow.unmaximize();
-    else mainWindow.maximize();
-    mainWindow.webContents.send(
-      'window:maximized-state',
-      mainWindow.isMaximized(),
-    );
-  });
-  ipcMain.on('window:close', () => mainWindow?.hide());
+  hardenWebContents(mainWindow);
+
+  // Titlebar controls. Register ONCE at module scope; registering inside
+  // createMainWindow duplicated listeners every time the window was recreated.
+  if (!windowIpcRegistered) {
+    windowIpcRegistered = true;
+    ipcMain.on('window:minimize', () => mainWindow?.minimize());
+    ipcMain.on('window:maximize', () => {
+      if (!mainWindow) return;
+      if (mainWindow.isMaximized()) mainWindow.unmaximize();
+      else mainWindow.maximize();
+      mainWindow.webContents.send(
+        'window:maximized-state',
+        mainWindow.isMaximized(),
+      );
+    });
+    ipcMain.on('window:close', () => mainWindow?.hide());
+  }
 
   mainWindow.on('maximize', () => {
     mainWindow.webContents.send('window:maximized-state', true);
@@ -353,7 +419,7 @@ function createTray() {
 
 // Windows Clipboard Sniffer
 function startClipboardWatcher() {
-  const downloadPattern = /^(https?:\/\/|magnet:\?xt=).*\.(zip|rar|7z|tar|gz|iso|exe|msi|mp4|mkv|mov|ts|m3u8|pdf|epub)(\?.*)?$/i;
+  const downloadPattern = /^(https?:\/\/|magnet:\?xt=).*\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|exe|msi|msix|apk|dmg|pkg|deb|rpm|bin|mp4|mkv|mov|avi|webm|flv|m4v|ts|m3u8|mp3|flac|wav|aac|m4a|ogg|pdf|epub|mobi|docx?|xlsx?|pptx?|csv|torrent)(\?.*)?$/i;
   // url -> { lastPromptAt, lastSeenState }. Tracks BOTH the prompt cooldown
   // and the latest task state we observed for the URL — so we don't re-prompt
   // when the user re-copies a completed/failed URL a minute later, and don't
@@ -367,7 +433,11 @@ function startClipboardWatcher() {
   ]);
 
   // Keep the handle so before-quit can stop the watcher cleanly
+  let clipboardBusy = false;
   clipboardWatcher = setInterval(async () => {
+    if (clipboardBusy) return;
+    clipboardBusy = true;
+    try {
     const now = Date.now();
     // Memory fix: prune expired cooldown entries so the map can't grow
     // unbounded over long-running sessions.
@@ -421,12 +491,15 @@ function startClipboardWatcher() {
         createDownloadPrompt(text);
       }
     }
+    } finally {
+      clipboardBusy = false;
+    }
   }, 1000);
 }
 
 // IPC Handlers
 ipcMain.handle('dialog:open-directory', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog({
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow || undefined, {
     properties: ['openDirectory']
   });
   return canceled ? null : filePaths[0];
@@ -533,13 +606,10 @@ ipcMain.on('prompt:close', () => {
 // even on a 'window-X' quit.
 app.on('window-all-closed', () => {
   if (process.platform === 'darwin') return;
-  // Trigger our before-quit handler so aria2's session is saved before
-  // the process dies. app.quit() chains into before-quit which honours
-  // the isQuitting flag, so calling it directly is safe.
-  if (!app.isQuitting) {
-    app.isQuitting = true;
-    app.quit();
-  }
+  // Let before-quit handle the shutdown sequence (it uses shutdownStarted,
+  // not app.isQuitting, as its re-entrancy guard). Pre-setting isQuitting
+  // here used to make before-quit bail out and orphan aria2.
+  app.quit();
 });
 
 // On macOS, when the dock icon is clicked with no windows open, recreate
@@ -553,14 +623,45 @@ app.on('activate', () => {
   }
 });
 
+async function waitForHttpServer(timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${APP_ORIGIN}/api/settings`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (r.ok) {
+        const body = await r.json().catch(() => null);
+        if (body && typeof body === 'object' && 'downloadDir' in body) return true;
+      }
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return false;
+}
+
 app.whenReady().then(async () => {
   startAriaDaemon();
   // Do not expose a ready-looking window while the backend is still starting.
   // This removes the first-click race in packaged builds where aria2 may need
   // a few seconds to initialize its RPC listener and session file.
   const ariaReady = await waitForAriaDaemon();
-  if (!ariaReady) {
+  if (ariaReady) ariaRestartAttempts = 0;
+  else {
     console.error('[lsdm] aria2 is unavailable; downloads will be reported as backend failures.');
+  }
+  const serverReady = await waitForHttpServer();
+  if (!serverReady) {
+    console.error('[lsdm] local API server did not respond on', APP_ORIGIN);
+    if (Notification.isSupported()) {
+      new Notification({
+        title: 'LSDM could not start',
+        body: `Port ${SERVER_PORT} is already in use by another program, or the local server failed to start.`,
+      }).show();
+    }
+    app.isQuitting = true;
+    app.quit();
+    return;
   }
   createMainWindow();
   // Don't swallow tray creation errors. Tray APIs can fail when there's no
@@ -589,13 +690,14 @@ app.whenReady().then(async () => {
 // daemon ignores the request — this used to be the only path, which meant
 // SIGKILL'd aria2 had no chance to flush state.
 async function shutdownAriaDaemon() {
-  if (!ariaProcess) return;
+  const proc = ariaProcess;
+  if (!proc || proc.exitCode !== null) return;
   const secret = process.env.ARIA2_SECRET;
   if (secret) {
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 1500);
-      const r1 = await fetch('http://127.0.0.1:6800/jsonrpc', {
+      const r1 = await fetch(`http://127.0.0.1:${ARIA_PORT}/jsonrpc`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -614,7 +716,7 @@ async function shutdownAriaDaemon() {
     try {
       const ctrl2 = new AbortController();
       const timer2 = setTimeout(() => ctrl2.abort(), 2000);
-      const r2 = await fetch('http://127.0.0.1:6800/jsonrpc', {
+      const r2 = await fetch(`http://127.0.0.1:${ARIA_PORT}/jsonrpc`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -635,24 +737,25 @@ async function shutdownAriaDaemon() {
   await new Promise((resolve) => {
     let done = false;
     const finish = () => { if (!done) { done = true; resolve(); } };
-    ariaProcess.once('exit', finish);
+    if (proc.exitCode !== null) return finish();
+    proc.once('exit', () => { clearTimeout(fallback); finish(); });
     const fallback = setTimeout(() => {
-      try { ariaProcess.kill('SIGKILL'); } catch {}
+      try { proc.kill('SIGKILL'); } catch {}
       finish();
     }, 5000);
-    ariaProcess.once('exit', () => clearTimeout(fallback));
   });
 }
 
 app.on('before-quit', async (event) => {
-  if (app.isQuitting) return; // re-entrancy guard
+  if (shutdownStarted) return; // re-entrancy guard
+  shutdownStarted = true;
   app.isQuitting = true;
+  if (ariaRestartTimer) clearTimeout(ariaRestartTimer);
   // Stop the clipboard sniffer so it can't fire a prompt mid-shutdown
   if (clipboardWatcher) clearInterval(clipboardWatcher);
   // Block quit until aria2 saved its session. The handler is async but
-  // Electron only waits for it if we register on will-quit too — so we
-  // also keep a fallback SIGKILL timer in case the RPC hangs.
-  if (ariaProcess) {
+  // Electron only waits for it if we preventDefault and exit ourselves.
+  if (ariaProcess && ariaProcess.exitCode === null) {
     event.preventDefault();
     shutdownAriaDaemon()
       .catch((e) => console.warn('[lsdm] shutdownAriaDaemon error:', e?.message || e))

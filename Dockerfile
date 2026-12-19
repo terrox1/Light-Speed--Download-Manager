@@ -18,12 +18,13 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 
 COPY server.js ./
+COPY lib ./lib
 COPY public ./public
 
 # Bind to all interfaces inside the container (the HOST/host binding is overridden).
 ENV HOST=0.0.0.0 PORT=3000
 
-EXPOSE 3000 6800
+EXPOSE 3000
 
 # Standalone mode: the server auto-spawns aria2 on Linux via `command -v aria2c`.
-CMD ["npm", "start", "--", "--standalone"]
+CMD ["npm", "run", "start:server"]

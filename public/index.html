@@ -3,7 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" />
   <title>LSDM Pro</title>
+  <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body class="app-window">
@@ -29,7 +31,7 @@
       </div>
 
       <nav class="nav-group">
-        <button class="nav-item active" data-tab="downloading">
+        <button class="nav-item" data-tab="downloading">
           <span class="nav-label">Downloading</span>
           <span class="badge badge-active" id="badge-downloading">0</span>
         </button>
@@ -41,7 +43,7 @@
           <span class="nav-label">Completed</span>
           <span class="badge" id="badge-completed">0</span>
         </button>
-        <button class="nav-item" data-tab="all">
+        <button class="nav-item active" data-tab="all">
           <span class="nav-label">All Downloads</span>
           <span class="badge" id="badge-all">0</span>
         </button>
@@ -62,6 +64,11 @@
           <span class="nav-label">Programs</span>
         </button>
       </nav>
+
+      <div class="sidebar-theme">
+        <div class="sidebar-section-title">THEME</div>
+        <div id="theme-swatches" class="theme-swatches" role="radiogroup" aria-label="App theme"></div>
+      </div>
 
       <div class="sidebar-footer">
         <button class="nav-item" data-tab="extension">
@@ -96,6 +103,10 @@
         </button>
 
         <div class="toolbar-stats">
+          <div class="stat-box speed-chart-box">
+            <span class="stat-label">SPEED HISTORY</span>
+            <canvas id="speed-chart" width="120" height="26" aria-label="Global download speed history"></canvas>
+          </div>
           <div class="stat-box">
             <span class="stat-label">GLOBAL SPEED</span>
             <span class="stat-val speed" id="global-speed">0.0 MB/s</span>
@@ -105,6 +116,33 @@
             <span class="stat-val" id="global-threads">0</span>
           </div>
         </div>
+      </section>
+
+      <!-- Search / Sort / Speed limit controls -->
+      <section class="filter-bar">
+        <div class="search-wrap">
+          <span class="search-icon" aria-hidden="true">🔍</span>
+          <input id="download-search" type="search" placeholder="Search downloads…" autocomplete="off" aria-label="Search downloads" />
+        </div>
+        <select id="download-sort" class="inline-input compact-select" aria-label="Sort downloads">
+          <option value="default">Sort: Default</option>
+          <option value="name">Name A–Z</option>
+          <option value="progress">Progress (high → low)</option>
+          <option value="speed">Speed (fast → slow)</option>
+          <option value="size">Size (large → small)</option>
+          <option value="status">Status</option>
+        </select>
+        <select id="speed-limit" class="inline-input compact-select" title="Global download speed cap" aria-label="Global speed limit">
+          <option value="0">Speed: Unlimited</option>
+          <option value="1048576">Limit: 1 MB/s</option>
+          <option value="5242880">Limit: 5 MB/s</option>
+          <option value="10485760">Limit: 10 MB/s</option>
+          <option value="52428800">Limit: 50 MB/s</option>
+        </select>
+        <label class="compact-toggle" title="Show denser download rows">
+          <input type="checkbox" id="compact-toggle" />
+          <span>Compact</span>
+        </label>
       </section>
 
       <!-- Tab View: Task Grid -->
@@ -157,7 +195,7 @@
         <strong>Default Connections per File</strong>
         <div class="sub-text">Recommended: 16 threads for saturating high-bandwidth connections.</div>
       </div>
-      <input type="number" id="setting-threads" value="16" min="1" max="64" class="inline-input" />
+      <input type="number" id="setting-threads" value="16" min="1" max="16" class="inline-input" />
     </div>
 
     <div class="setting-row">
@@ -172,7 +210,19 @@
       </select>
     </div>
 
-    <div style="margin-top: 20px; display: flex; justify-content: flex-end;">
+    <div class="setting-row">
+      <div>
+        <strong>Notify When a Download Finishes</strong>
+        <div class="sub-text">Desktop notification, toast, and a short chime on completion.</div>
+      </div>
+      <label class="compact-toggle" title="Completion notifications">
+        <input type="checkbox" id="setting-notify" checked />
+        <span>Enabled</span>
+      </label>
+    </div>
+
+    <div style="margin-top: 20px; display: flex; justify-content: space-between; gap: 8px;">
+      <button id="btn-open-downloads" class="tool-btn" type="button">📂 Open Downloads Folder</button>
       <button id="btn-save-settings" class="btn-cyan">Save Settings</button>
     </div>
   </div>
@@ -189,8 +239,8 @@
     </div>
 
     <div class="modal-body">
-      <label for="modal-url">URL or Magnet Link</label>
-      <input id="modal-url" type="text" placeholder="https://example.com/file.zip or magnet:?xt=..." autocomplete="off" />
+      <label for="modal-url">URL or Magnet Link <span class="label-hint">(paste multiple URLs on separate lines for batch add)</span></label>
+      <textarea id="modal-url" rows="2" placeholder="https://example.com/file.zip or magnet:?xt=..." autocomplete="off" spellcheck="false"></textarea>
 
       <div class="modal-file-upload">
         <label for="modal-torrent-file">Or Select a .torrent File</label>
@@ -204,7 +254,7 @@
         </div>
         <div style="flex: 1;">
           <label for="modal-split">Connections</label>
-          <input id="modal-split" type="number" value="16" min="1" max="32" />
+          <input id="modal-split" type="number" value="16" min="1" max="16" />
         </div>
       </div>
 
@@ -217,6 +267,8 @@
     </div>
   </div>
 </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/app.js"></script>
 </body>

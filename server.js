@@ -8,6 +8,15 @@ const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
 const { spawn, execFileSync } = require("child_process");
+const { openUniqueFile } = require("./lib/files");
+const {
+  assertPublicHttpUrl,
+  fetchPublicUrl,
+  isAllowedOrigin,
+  readBodyLimited,
+  redactAriaOptions,
+  validateHttpUrl,
+} = require("./lib/security");
 // Available when running inside the Electron main process (packaged app only).
 // Guarded require so `node server.js` in dev still works without Electron.
 let electronApp = null;
@@ -107,9 +116,23 @@ function spawnAriaForStandalone() {
 
 const app = express();
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: "/ws" });
+const wss = new WebSocketServer({ noServer: true });
 
-const port = process.env.PORT || 3000;
+const port = Number(process.env.PORT) || 3000;
+server.on("upgrade", (request, socket, head) => {
+  let pathname = "";
+  try {
+    pathname = new URL(request.url, `http://${request.headers.host || "127.0.0.1"}`).pathname;
+  } catch {}
+  if (pathname !== "/ws" || !isAllowedOrigin(request.headers.origin, port)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(request, socket, head, (webSocket) => {
+    wss.emit("connection", webSocket, request);
+  });
+});
 // Packaging-aware paths: inside an electron-builder asar archive __dirname is
 // read-only (app.asar/...). Downloads, config.json and logs MUST live in the
 // per-user appData dir instead. In dev (or plain `node server.js`) keep using
@@ -120,6 +143,11 @@ const port = process.env.PORT || 3000;
 //   3. %APPDATA%\LSDM                                     (roaming profile)
 //   4. os.tmpdir()/LSDM                                   (last-resort, always writable)
 function resolveWritableAppRoot() {
+  if (process.env.LSDM_DATA_DIR) {
+    const root = path.resolve(process.env.LSDM_DATA_DIR);
+    fs.mkdirSync(root, { recursive: true });
+    return root;
+  }
   if (process.defaultApp || !__dirname.includes("app.asar")) return __dirname;
   try {
     return electronApp.getPath("userData");
@@ -158,6 +186,8 @@ let appConfig = {
   downloadDir: path.resolve(appRoot, "downloads"),
   defaultSplit: 16,
   diskCache: "128M",
+  // Global aria2 download cap in bytes/sec. 0 = unlimited.
+  speedLimit: 0,
   // Per-host throttle. Home users with one or two real servers typically
   // hit residential NAT limits at ~256 concurrent sockets; this lets them
   // set a ceiling per hostname so a single slow host can't starve everything
@@ -178,9 +208,72 @@ if (!fs.existsSync(appConfig.downloadDir))
 // produces an iterator we spread into an array on broadcast.
 const tasks = new Map();
 
+function requestBody(req) {
+  return req.body && typeof req.body === "object" && !Array.isArray(req.body)
+    ? req.body
+    : {};
+}
+
+const TERMINAL_STATES = new Set(["complete", "error", "failed", "cancelled", "removed"]);
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+// Resolve a filename strictly inside the download directory. Basename strips
+// any path separators that could have leaked in from torrent metadata.
+function resolveInsideDownloadDir(dir, name) {
+  const base = path.resolve(dir || appConfig.downloadDir);
+  const safe = path.basename(String(name || ""));
+  if (!safe) return null;
+  const target = path.resolve(base, safe);
+  if (target === base || !target.startsWith(base + path.sep)) return null;
+  return target;
+}
+
+function publicTask(task) {
+  const { _cancelPromise, _abortController, _retry, _torrentBase64, filePath, ...visible } = task;
+  if (visible.options) visible.options = redactAriaOptions(visible.options);
+  if (visible.url) {
+    try {
+      const url = new URL(visible.url);
+      url.username = "";
+      url.password = "";
+      for (const key of [...url.searchParams.keys()]) {
+        if (/token|auth|signature|(^|_)key$|password|secret|credential|^at$|^uuid$/i.test(key)) {
+          url.searchParams.set(key, "[redacted]");
+        }
+      }
+      visible.url = url.href;
+    } catch {}
+  }
+  return visible;
+}
+
+setInterval(() => {
+  const terminal = [];
+  for (const [id, task] of tasks) {
+    if (["complete", "error", "failed", "cancelled", "removed"].includes(task.state)) {
+      terminal.push(id);
+    }
+  }
+  const excess = terminal.length - 500;
+  for (let i = 0; i < excess; i++) tasks.delete(terminal[i]);
+}, 60_000).unref();
+
 app.use(express.json({ limit: "50mb" }));
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  const origin = req.get("Origin");
+  const fetchSite = req.get("Sec-Fetch-Site");
+  if (!isAllowedOrigin(origin, port) || (fetchSite === "cross-site" && !origin)) {
+    return res.status(403).json({ error: "Cross-origin request denied" });
+  }
+  if (origin) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.sendStatus(204);
@@ -194,7 +287,7 @@ app.get("/", (req, res) =>
 app.get("/ariang", (req, res) =>
   res.sendFile(path.join(__dirname, "public", "ariang.html")),
 );
-app.get("/api/status", (req, res) => res.json([...tasks.values()]));
+app.get("/api/status", (req, res) => res.json([...tasks.values()].map(publicTask)));
 
 // ---- Aria2 Monitor API (used by /ariang page & extension popup) ----
 app.get("/api/aria2/status", async (req, res) => {
@@ -218,7 +311,15 @@ app.get("/api/aria2/task/:gid", async (req, res) => {
     return res
       .status(404)
       .json({ error: resp?.error?.message || "GID not found" });
-  res.json(resp.result);
+  const sanitized = { ...resp.result };
+  if (sanitized.options) sanitized.options = redactAriaOptions(sanitized.options);
+  if (Array.isArray(sanitized.files)) {
+    sanitized.files = sanitized.files.map((f) => ({
+      ...f,
+      path: f.path ? path.basename(f.path) : f.path,
+    }));
+  }
+  res.json(sanitized);
 });
 
 app.post("/api/aria2/:gid/pause", async (req, res) => {
@@ -253,29 +354,34 @@ app.post("/api/aria2/:gid/resume", async (req, res) => {
 app.post("/api/aria2/:gid/cancel", async (req, res) => {
   const gid = req.params.gid;
   const rm = await aria2Request("aria2.forceRemove", [gid]);
-  if (!rm?.result)
-    return res
-      .status(502)
-      .json({ ok: false, error: rm?.error?.message || "aria2 RPC failed" });
-  await aria2Request("aria2.removeDownloadResult", [gid]);
+  if (!rm?.result) {
+    // The GID may already be stopped/completed (aria2 reports error 1/3).
+    // Clearing its download result is still the right thing to do.
+    const errCode = String(rm?.error?.code ?? "");
+    const terminalTask = [...tasks.values()].some(
+      (t) => t.aria2?.gid === gid && TERMINAL_STATES.has(t.state),
+    );
+    if (errCode !== "1" && errCode !== "3" && !terminalTask) {
+      return res
+        .status(502)
+        .json({ ok: false, error: rm?.error?.message || "aria2 RPC failed" });
+    }
+  }
+  await aria2Request("aria2.removeDownloadResult", [gid]).catch(() => {});
 
-  // Clean up partial files for the matching task
   for (const [id, t] of tasks.entries()) {
     if (t.aria2?.gid === gid) {
-      try {
-        const files = await fsp.readdir(appConfig.downloadDir);
-        for (const f of files) {
-          if (
-            f === t.fileName ||
-            f.startsWith(t.fileName + ".") ||
-            f.startsWith(id)
-          ) {
-            await fsp
-              .unlink(path.join(appConfig.downloadDir, f))
-              .catch(() => {});
-          }
-        }
-      } catch {}
+      if (TERMINAL_STATES.has(t.state)) {
+        tasks.delete(id);
+        continue;
+      }
+      t.state = "cancelled";
+      const targetDir = t.options?.dir || appConfig.downloadDir;
+      const target = resolveInsideDownloadDir(targetDir, t.fileName);
+      if (target) {
+        await fsp.unlink(target).catch(() => {});
+        await fsp.unlink(`${target}.aria2`).catch(() => {});
+      }
       tasks.delete(id);
     }
   }
@@ -284,14 +390,22 @@ app.post("/api/aria2/:gid/cancel", async (req, res) => {
 });
 
 app.post("/api/aria2/:gid/options", async (req, res) => {
-  const { split, maxConnectionPerServer } = req.body;
+  const { split, maxConnectionPerServer } = requestBody(req);
   const opts = {};
-  if (split != null)
-    opts.split = String(Math.min(64, Math.max(1, Number(split))));
-  if (maxConnectionPerServer != null)
-    opts["max-connection-per-server"] = String(
-      Math.min(16, Math.max(1, Number(maxConnectionPerServer))),
-    );
+  if (split != null) {
+    const value = Number(split);
+    if (!Number.isFinite(value) || value < 1 || value > 64) {
+      return res.status(400).json({ ok: false, error: "Split must be between 1 and 64." });
+    }
+    opts.split = String(Math.round(value));
+  }
+  if (maxConnectionPerServer != null) {
+    const value = Number(maxConnectionPerServer);
+    if (!Number.isFinite(value) || value < 1 || value > 16) {
+      return res.status(400).json({ ok: false, error: "Connections per server must be between 1 and 16." });
+    }
+    opts["max-connection-per-server"] = String(Math.round(value));
+  }
   if (Object.keys(opts).length === 0)
     return res.json({ ok: false, error: "No options provided" });
 
@@ -325,38 +439,48 @@ app.post("/api/aria2/:gid/options", async (req, res) => {
       });
     }
   }
+  const gid = req.params.gid;
+  const t = [...tasks.values()].find((x) => x.aria2?.gid === gid);
+  if (t) {
+    t.split = clampInt(split ?? t.split, 1, 64, t.split || 16);
+    if (maxConnectionPerServer != null)
+      t.maxConnectionPerServer = clampInt(maxConnectionPerServer, 1, 16, t.maxConnectionPerServer || 16);
+  }
+  broadcastTasks();
   res.json({ ok: true });
 });
 
 // Settings API
 app.get("/api/settings", (req, res) => res.json(appConfig));
 app.post("/api/settings", (req, res) => {
-  const { downloadDir, defaultSplit, diskCache, perHostMaxConnections } = req.body;
+  const { downloadDir, defaultSplit, diskCache, speedLimit, perHostMaxConnections } = requestBody(req);
+  const next = { ...appConfig };
   try {
     if (downloadDir) {
       const resolved = path.resolve(String(downloadDir).trim());
-      // Validation fix: any garbage string used to be persisted verbatim,
-      // after which EVERY download failed silently. Verify we can create/use
-      // the directory BEFORE saving it as the app-wide download dir.
       if (!path.isAbsolute(resolved))
-        return res
-          .status(400)
-          .json({
-            ok: false,
-            error: "Download folder must be an absolute path.",
-          });
-      fs.mkdirSync(resolved, { recursive: true }); // throws on invalid drive / permission denied
-      appConfig.downloadDir = resolved;
+        return res.status(400).json({ ok: false, error: "Download folder must be an absolute path." });
+      fs.mkdirSync(resolved, { recursive: true });
+      next.downloadDir = resolved;
     }
     if (defaultSplit != null) {
       const n = Number(defaultSplit);
-      if (!Number.isFinite(n) || n < 1 || n > 64)
-        return res
-          .status(400)
-          .json({ ok: false, error: "Threads must be between 1 and 64." });
-      appConfig.defaultSplit = Math.round(n);
+      if (!Number.isFinite(n) || n < 1 || n > 16)
+        return res.status(400).json({ ok: false, error: "Connections must be between 1 and 16." });
+      next.defaultSplit = Math.round(n);
     }
-    if (diskCache) appConfig.diskCache = String(diskCache);
+    if (diskCache != null) {
+      const allowedCaches = new Set(["64M", "128M", "256M"]);
+      if (!allowedCaches.has(String(diskCache)))
+        return res.status(400).json({ ok: false, error: "Disk cache must be 64M, 128M, or 256M." });
+      next.diskCache = String(diskCache);
+    }
+    if (speedLimit !== undefined) {
+      const n = Number(speedLimit);
+      if (!Number.isFinite(n) || n < 0)
+        return res.status(400).json({ ok: false, error: "Speed limit must be 0 or a positive byte rate." });
+      next.speedLimit = Math.round(n);
+    }
     if (perHostMaxConnections !== undefined) {
       if (
         perHostMaxConnections === null ||
@@ -365,7 +489,7 @@ app.post("/api/settings", (req, res) => {
       ) {
         return res.status(400).json({
           ok: false,
-          error: "perHostMaxConnections must be an object: { 'host': 1..64 }",
+          error: "perHostMaxConnections must be an object: { 'host': 1..16 }",
         });
       }
       const clean = {};
@@ -373,27 +497,55 @@ app.post("/api/settings", (req, res) => {
         const norm = String(host).toLowerCase().trim();
         if (!norm) continue;
         const n = Number(val);
-        if (!Number.isFinite(n) || n < 1 || n > 64) {
+        if (!Number.isFinite(n) || n < 1 || n > 16) {
           return res.status(400).json({
             ok: false,
-            error: `perHostMaxConnections['${host}'] must be between 1 and 64.`,
+            error: `perHostMaxConnections['${host}'] must be between 1 and 16.`,
           });
         }
         clean[norm] = Math.round(n);
       }
-      appConfig.perHostMaxConnections = clean;
+      next.perHostMaxConnections = clean;
     }
 
-    fs.writeFileSync(configPath, JSON.stringify(appConfig, null, 2));
+    // Commit only after every field validated, then persist atomically.
+    appConfig = next;
+    const tmpPath = `${configPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(appConfig, null, 2));
+    fs.renameSync(tmpPath, configPath);
     res.json({ ok: true, config: appConfig });
   } catch (err) {
-    res
-      .status(400)
-      .json({
-        ok: false,
-        error: `Could not use that download folder: ${err.message}`,
-      });
+    res.status(400).json({
+      ok: false,
+      error: `Could not save settings: ${err.message}`,
+    });
   }
+});
+
+// Global speed cap — forwards to aria2's daemon-wide option and persists it.
+app.post("/api/speed-limit", async (req, res) => {
+  const { limit } = requestBody(req);
+  const n = Number(limit);
+  if (!Number.isFinite(n) || n < 0) {
+    return res.status(400).json({ ok: false, error: "Speed limit must be 0 (unlimited) or a positive byte rate." });
+  }
+  const bytes = Math.round(n);
+  const resp = await aria2Request("aria2.changeGlobalOption", [
+    { "max-overall-download-limit": bytes === 0 ? "0" : `${bytes}` },
+  ]);
+  if (!resp || resp.error) {
+    return res.status(502).json({
+      ok: false,
+      error: resp?.error?.message || "Could not apply speed limit to aria2.",
+    });
+  }
+  appConfig.speedLimit = bytes;
+  try {
+    const tmpPath = `${configPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(appConfig, null, 2));
+    fs.renameSync(tmpPath, configPath);
+  } catch {}
+  res.json({ ok: true, speedLimit: bytes });
 });
 
 // Top High-Speed Public BitTorrent Trackers (expanded list for max peer discovery)
@@ -444,9 +596,30 @@ const defaultHeaders = {
 };
 
 function normalizeHeaders(headers = {}) {
-  const result = Object.assign({}, defaultHeaders, headers || {});
-  if (result.cookie && !result.Cookie) result.Cookie = result.cookie;
-  if (result.referer && !result.Referer) result.Referer = result.referer;
+  const merged = new Map();
+  const put = (key, value) => {
+    if (!key || value == null || value === "") return;
+    const cleanKey = String(key).replace(/[\r\n:]/g, "");
+    const cleanValue = String(value).replace(/[\r\n]/g, " ");
+    merged.set(cleanKey.toLowerCase(), [cleanKey, cleanValue]);
+  };
+  for (const [k, v] of Object.entries(defaultHeaders)) put(k, v);
+  if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+    for (const [k, v] of Object.entries(headers)) put(k, v);
+  }
+  const canonical = {
+    "user-agent": "User-Agent",
+    accept: "Accept",
+    "accept-language": "Accept-Language",
+    "accept-encoding": "Accept-Encoding",
+    referer: "Referer",
+    cookie: "Cookie",
+    origin: "Origin",
+  };
+  const result = {};
+  for (const [lower, [orig, value]] of merged) {
+    result[canonical[lower] || orig] = value;
+  }
   return result;
 }
 
@@ -528,26 +701,8 @@ function validateDownloadUrl(rawUrl) {
     return { ok: true };
   }
 
-  let parsed;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return {
-      ok: false,
-      error: "URL is not a valid HTTP/HTTPS URL or magnet link",
-    };
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return {
-      ok: false,
-      error: `URL protocol "${parsed.protocol}" is not supported (use http, https, or magnet)`,
-    };
-  }
-  if (!parsed.hostname || !parsed.hostname.includes(".")) {
-    return { ok: false, error: "URL is missing a valid hostname" };
-  }
-  return { ok: true };
+  const checked = validateHttpUrl(rawUrl);
+  return checked.ok ? { ok: true } : checked;
 }
 
 // HEAD probe cache. Some CDNs (Cloudflare-fronted, YouTube mirrors) answer
@@ -610,13 +765,32 @@ async function aria2Request(method, params = []) {
 }
 
 // In server.js -> Replace app.post('/api/hls/download') with this robust engine:
-app.post("/api/hls/download", async (req, res) => {
-  const { url, fileName, headers = {} } = req.body;
+async function startHlsDownload(body, res) {
+  const { url, fileName, headers = {}, category = "Videos", split } = body || {};
   if (!url) return res.status(400).json({ error: "URL required" });
+  try {
+    await assertPublicHttpUrl(url);
+  } catch (error) {
+    return res.status(400).json({ error: error.message });
+  }
+
+  for (const t of tasks.values()) {
+    if (t.isHls && t.url === url && ["downloading", "queued", "paused"].includes(t.state)) {
+      return res.status(409).json({ error: "This HLS stream is already downloading.", existingId: t.id });
+    }
+  }
 
   const safeName = sanitizeFileName(fileName || `hls_video_${Date.now()}.mp4`);
-  const destPath = path.join(appConfig.downloadDir, safeName);
+  // Each HLS worker fetches whole independent segments, so — unlike range
+  // splitting on a single HTTP file — it scales well past 16 concurrent
+  // sockets and is usually the only way to get past per-connection CDN caps.
+  const taskSplit =
+    split == null || split === ""
+      ? 32
+      : clampInt(split, 32, 64, 32);
+  let destPath = path.join(appConfig.downloadDir, safeName);
   const id = `hls-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  const abortController = new AbortController();
 
   tasks.set(id, {
     id,
@@ -627,12 +801,23 @@ app.post("/api/hls/download", async (req, res) => {
     progress: 0,
     downloaded: 0,
     total: null,
-    split: 16,
-    category: "Videos",
+    split: taskSplit,
+    category,
     backend: "HLS Engine",
     isHls: true,
     speed: 0,
-    connections: 16,
+    connections: taskSplit,
+    _abortController: abortController,
+    _retry: {
+      endpoint: "/api/hls/download",
+      payload: {
+        url,
+        fileName: safeName,
+        headers,
+        category,
+        split: taskSplit,
+      },
+    },
   });
   // _cancelPromise resolves when the worker below has actually exited.
   // The /cancel endpoint awaits this instead of guessing with a timer —
@@ -671,20 +856,60 @@ app.post("/api/hls/download", async (req, res) => {
         requestHeaders["Cookie"] = headers.Cookie || headers.cookie;
       }
 
+      // CDNs frequently reject a cross-origin Origin/Referer copied from the
+      // page (HTTP 403) while accepting same-site or no Referer. Try the
+      // caller's headers first, then playlist-derived headers, then bare.
+      function hlsHeadersWith(base, fallbackUrl) {
+        const next = { ...base };
+        if (fallbackUrl) {
+          next.Referer = fallbackUrl;
+          try { next.Origin = new URL(fallbackUrl).origin; } catch {}
+        }
+        return next;
+      }
+      function hlsBareHeaders(base) {
+        const next = { ...base };
+        delete next.Referer;
+        delete next.Origin;
+        return next;
+      }
+      const hlsOriginCache = new Map();
+      const HLS_SEGMENT_TIMEOUT_MS = 25000;
+      async function fetchHlsResource(targetUrl, fallbackUrl, timeoutMs = HLS_SEGMENT_TIMEOUT_MS) {
+        const attempts = [requestHeaders];
+        if (requestHeaders.Referer || requestHeaders.Origin) {
+          attempts.push(hlsHeadersWith(requestHeaders, fallbackUrl));
+          attempts.push(hlsBareHeaders(requestHeaders));
+        }
+        let last = null;
+        for (const headers of attempts) {
+          const res = await fetchPublicUrl(targetUrl, {
+            headers,
+            signal: t._abortController.signal,
+          }, {
+            originCache: hlsOriginCache,
+            timeoutMs,
+          });
+          if (res.ok) return res;
+          last = res;
+          if (res.status !== 401 && res.status !== 403) return res;
+          await res.body?.cancel?.().catch?.(() => {});
+        }
+        return last;
+      }
+
       // 2. Recursive Playlist Traversal with Status Code Validation
-      async function fetchPlaylist(targetUrl) {
-        const response = await fetch(targetUrl, {
-          headers: requestHeaders,
-          redirect: "follow",
-        });
+      async function fetchPlaylist(targetUrl, depth = 0) {
+        if (depth >= 6) throw new Error("HLS master playlist nesting is too deep");
+        const response = await fetchHlsResource(targetUrl, targetUrl);
         if (!response.ok) {
           throw new Error(
             `Server returned HTTP ${response.status} (${response.statusText})`,
           );
         }
 
-        let text = await response.text();
-        text = text.replace(/^\uFEFF/, "").trim(); // Remove UTF-8 BOM
+        let text = (await readBodyLimited(response, 5 * 1024 * 1024)).toString("utf8");
+        text = text.replace(/^\uFEFF/, "").trim();
 
         if (!text.toUpperCase().includes("#EXTM3U")) {
           throw new Error("Remote URL did not return a valid M3U8 manifest.");
@@ -710,7 +935,7 @@ app.post("/api/hls/download", async (req, res) => {
               }
             }
           }
-          if (bestStreamUri) return fetchPlaylist(bestStreamUri);
+          if (bestStreamUri) return fetchPlaylist(bestStreamUri, depth + 1);
         }
 
         return { finalUrl: response.url || targetUrl, text };
@@ -723,43 +948,60 @@ app.post("/api/hls/download", async (req, res) => {
       const segmentUrls = [];
       let currentKey = null;
       let currentIv = null;
+      let mediaSequence = 0;
+      let initMap = null;
 
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
-
-        // Check for AES-128 stream encryption
+        if (!line) continue;
+        if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+          mediaSequence = Number(line.split(":", 2)[1]) || 0;
+          continue;
+        }
+        if (line.startsWith("#EXT-X-DISCONTINUITY")) continue;
+        if (/^#EXT-X-(?:BYTERANGE|PART(?:-|:|$)|SKIP|RENDITION-REPORT)/i.test(line)) {
+          throw new Error(`Unsupported HLS feature: ${line.split(":", 1)[0]}`);
+        }
         if (line.startsWith("#EXT-X-KEY:")) {
           const methodMatch = line.match(/METHOD=([^,\s]+)/i);
           const uriMatch = line.match(/URI="([^"]+)"/i);
           const ivMatch = line.match(/IV=0x([0-9a-fA-F]+)/i);
-
-          if (
-            methodMatch &&
-            methodMatch[1].toUpperCase() === "AES-128" &&
-            uriMatch
-          ) {
-            const keyUrl = /^https?:\/\//i.test(uriMatch[1])
-              ? uriMatch[1]
-              : new URL(uriMatch[1], leaf.finalUrl).href;
-            const keyRes = await fetch(keyUrl, { headers: requestHeaders });
-            if (keyRes.ok) {
-              currentKey = Buffer.from(await keyRes.arrayBuffer());
-              if (ivMatch) currentIv = Buffer.from(ivMatch[1], "hex");
-            }
+          const method = methodMatch?.[1]?.toUpperCase();
+          if (method === "NONE") {
+            currentKey = null;
+            currentIv = null;
+          } else if (method === "AES-128" && uriMatch) {
+            const keyUrl = new URL(uriMatch[1], leaf.finalUrl).href;
+            const keyRes = await fetchHlsResource(keyUrl, leaf.finalUrl);
+            if (!keyRes.ok) throw new Error(`HLS key request failed: HTTP ${keyRes.status}`);
+            currentKey = await readBodyLimited(keyRes, 16);
+            if (currentKey.length !== 16) throw new Error("HLS AES-128 key must be exactly 16 bytes");
+            currentIv = ivMatch
+              ? Buffer.from(ivMatch[1].slice(-32).padStart(32, "0"), "hex")
+              : null;
+          } else {
+            throw new Error(`Unsupported HLS encryption method: ${method || "unknown"}`);
           }
+          continue;
         }
-
-        if (line && !line.startsWith("#")) {
-          const segUrl = /^https?:\/\//i.test(line)
-            ? line
-            : new URL(line, leaf.finalUrl).href;
-          segmentUrls.push({
-            url: segUrl,
-            key: currentKey,
-            iv: currentIv,
-            seq: segmentUrls.length,
-          });
+        if (line.startsWith("#EXT-X-MAP:")) {
+          const uriMatch = line.match(/URI="([^"]+)"/i);
+          if (!uriMatch) throw new Error("HLS initialization map has no URI");
+          const mapUrl = new URL(uriMatch[1], leaf.finalUrl).href;
+          if (initMap && initMap.url !== mapUrl) {
+            throw new Error("HLS playlists with changing initialization maps are not supported");
+          }
+          initMap = { url: mapUrl, key: currentKey, iv: currentIv };
+          continue;
         }
+        if (line.startsWith("#")) continue;
+        const segUrl = new URL(line, leaf.finalUrl).href;
+        segmentUrls.push({
+          url: segUrl,
+          key: currentKey,
+          iv: currentIv,
+          seq: mediaSequence + segmentUrls.length,
+        });
       }
 
       if (segmentUrls.length === 0) {
@@ -767,7 +1009,30 @@ app.post("/api/hls/download", async (req, res) => {
           "No playable video chunks found in the resolved stream.",
         );
       }
+      let initSegmentBuffer = null;
+      if (initMap) {
+        const mapResponse = await fetchHlsResource(initMap.url, leaf.finalUrl);
+        if (!mapResponse.ok) throw new Error(`HLS initialization map failed: HTTP ${mapResponse.status}`);
+        initSegmentBuffer = await readBodyLimited(mapResponse, 32 * 1024 * 1024);
+        if (initMap.key) {
+          if (!initMap.iv) throw new Error("Encrypted HLS initialization maps require an explicit IV");
+          const decipher = crypto.createDecipheriv("aes-128-cbc", initMap.key, initMap.iv);
+          initSegmentBuffer = Buffer.concat([decipher.update(initSegmentBuffer), decipher.final()]);
+        }
+      }
 
+      let outputName = safeName;
+      if (initMap) {
+        // fMP4 segments (with EXT-X-MAP) must keep an .mp4 container name.
+        outputName = outputName.replace(/\.(ts|m3u8)$/i, ".mp4");
+        if (!/\.mp4$/i.test(outputName)) outputName += ".mp4";
+      } else {
+        // Raw MPEG-TS segments must NOT be saved under .m3u8 or .mp4.
+        outputName = outputName.replace(/\.m3u8$/i, ".ts").replace(/\.mp4$/i, ".ts");
+        if (!/\.ts$/i.test(outputName)) outputName += ".ts";
+      }
+      t.fileName = outputName;
+      t.originalFileName = outputName;
       const totalSegments = segmentUrls.length;
       let completedSegments = 0;
       let downloadedBytes = 0;
@@ -785,14 +1050,26 @@ app.post("/api/hls/download", async (req, res) => {
         broadcastTasks();
       }, 1000);
 
-      fileHandle = await fsp.open(destPath, "w");
+      const reserved = await openUniqueFile(appConfig.downloadDir, outputName);
+      destPath = reserved.path;
+      fileHandle = reserved.handle;
+      t.fileName = reserved.fileName;
+      t.originalFileName = reserved.fileName;
+      t.filePath = destPath;
       const segmentBuffers = new Array(totalSegments);
-      // Speed fix: scale concurrency with stream length (capped) so long videos
-      // download much faster than a fixed 16 connections
+      // Bounded worker count and scheduling window cap out-of-order memory.
+      const requestedConcurrency = clampInt(t.split, 2, 64, 32);
       const concurrency = Math.min(
-        32,
-        Math.max(16, Math.ceil(totalSegments / 50)),
+        totalSegments,
+        Math.max(2, requestedConcurrency),
       );
+      t.connections = concurrency;
+      // Separate the scheduling window from the socket count. If one early
+      // segment is slow, a window equal to `concurrency` starves every other
+      // worker (they can't start new segments until the slow one lands),
+      // tanking throughput and stalling the file writer. A wider window keeps
+      // the connection pool saturated while out-of-order buffers stay bounded.
+      const lookahead = Math.max(concurrency * 4, 96);
       let currentIdx = 0;
       let writePointer = 0;
 
@@ -802,6 +1079,10 @@ app.post("/api/hls/download", async (req, res) => {
       const failedSegments = new Set(); // segments that exhausted all retries
       const writerLoop = (async () => {
         try {
+          if (initSegmentBuffer) {
+            await fileHandle.write(initSegmentBuffer);
+            initSegmentBuffer = null;
+          }
           while (writePointer < totalSegments) {
             if (!segmentBuffers[writePointer]) {
               // Skip-over fix: a segment that failed all 3 retries will NEVER
@@ -813,7 +1094,7 @@ app.post("/api/hls/download", async (req, res) => {
                 continue;
               }
               if (t.state === "cancelled") break;
-              await new Promise((r) => setTimeout(r, 25));
+              await new Promise((r) => setTimeout(r, 5));
               continue;
             }
             await fileHandle.write(segmentBuffers[writePointer]);
@@ -833,6 +1114,10 @@ app.post("/api/hls/download", async (req, res) => {
             await new Promise((r) => setTimeout(r, 300));
             continue;
           }
+          if (currentIdx >= Math.min(totalSegments, writePointer + lookahead)) {
+            await new Promise((r) => setTimeout(r, 5));
+            continue;
+          }
           const idx = currentIdx++;
           const segInfo = segmentUrls[idx];
 
@@ -841,9 +1126,7 @@ app.post("/api/hls/download", async (req, res) => {
           // falling back to linear backoff otherwise.
           for (let attempt = 0; attempt < 3; attempt++) {
             try {
-              const segRes = await fetch(segInfo.url, {
-                headers: requestHeaders,
-              });
+              const segRes = await fetchHlsResource(segInfo.url, leaf.finalUrl);
               if (!segRes.ok) {
                 // Retry-After: <seconds> (RFC) or HTTP-date. Sessions that
                 // 429 us for too long naturally back off instead of slamming
@@ -865,14 +1148,14 @@ app.post("/api/hls/download", async (req, res) => {
                 throw new Error(`HTTP ${segRes.status}`);
               }
 
-              let chunkBuf = Buffer.from(await segRes.arrayBuffer());
+              let chunkBuf = await readBodyLimited(segRes, 32 * 1024 * 1024);
 
               // Decrypt if stream is AES-128 encrypted
               if (segInfo.key) {
                 let iv = segInfo.iv;
                 if (!iv) {
                   iv = Buffer.alloc(16);
-                  iv.writeUInt32BE(segInfo.seq, 12);
+                  iv.writeBigUInt64BE(BigInt(segInfo.seq), 8);
                 }
                 const decipher = crypto.createDecipheriv(
                   "aes-128-cbc",
@@ -895,6 +1178,7 @@ app.post("/api/hls/download", async (req, res) => {
               );
               break;
             } catch (err) {
+              if (t.state === "cancelled") break;
               if (attempt === 2) {
                 console.error(
                   `Segment ${idx} fetch failed after retries:`,
@@ -937,6 +1221,10 @@ app.post("/api/hls/download", async (req, res) => {
     } catch (error) {
       if (speedMeter) clearInterval(speedMeter);
       if (fileHandle) await fileHandle.close().catch(() => {});
+      if (t.state === "cancelled") {
+        await fsp.unlink(destPath).catch(() => {});
+        return;
+      }
       t.state = "error";
       t.error = error.message;
       t.speed = 0;
@@ -947,6 +1235,14 @@ app.post("/api/hls/download", async (req, res) => {
       try { cancelResolve?.(); } catch {}
     }
   })();
+}
+
+app.post("/api/hls/download", (req, res) => {
+  startHlsDownload(requestBody(req), res).catch((error) => {
+    if (!res.headersSent) {
+      res.status(500).json({ error: error?.message || "Could not start HLS download" });
+    }
+  });
 });
 
 // Resolve Google Drive share links to direct-download URLs.
@@ -1187,7 +1483,7 @@ async function resolveGoogleDriveUrl(rawUrl, incomingCookie = null) {
 async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
   const t = tasks.get(taskId);
   if (!t) return;
-  const destPath = path.join(appConfig.downloadDir, fileName);
+  let destPath = path.join(appConfig.downloadDir, fileName);
   let fileHandle = null;
   let speedMeter = null;
   let downloadedBytes = 0; // hoisted: the completion sanity check below reads this outside the parallel/simple branches
@@ -1218,6 +1514,7 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
         const head = await fetch(url, {
           headers: { ...reqHeaders, Range: "bytes=0-0" },
           redirect: "follow",
+          signal: t._abortController.signal,
         });
         const ctype = (head.headers.get("content-type") || "").toLowerCase();
         if (!ctype.includes("text/html")) {
@@ -1246,14 +1543,16 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
     const probe = await fetch(downloadUrl, {
       headers: { ...reqHeaders, Range: "bytes=0-0" },
       redirect: "follow",
+      signal: t._abortController.signal,
     });
     if (!probe.ok)
       throw new Error(
         `Google returned HTTP ${probe.status} (file may be private)`,
       );
-    const cr = probe.headers.get("content-range"); // "bytes 0-0/4294967296"
-    const total = cr ? Number(cr.split("/")[1]) : null;
-    const acceptsRanges = total != null && !isNaN(total);
+    const cr = probe.headers.get("content-range");
+    const rangeMatch = cr?.match(/^bytes 0-0\/(\d+)$/i);
+    const total = rangeMatch ? Number(rangeMatch[1]) : null;
+    const acceptsRanges = probe.status === 206 && Number.isFinite(total) && total > 0;
     await probe.body?.cancel?.();
 
     t.total = total;
@@ -1262,7 +1561,12 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
     const maxGDriveWorkers = Number(t.split) || 16;
     if (acceptsRanges && total > 8 * 1024 * 1024) t.connections = maxGDriveWorkers;
 
-    fileHandle = await fsp.open(destPath, "w");
+    const reserved = await openUniqueFile(appConfig.downloadDir, fileName);
+    destPath = reserved.path;
+    fileHandle = reserved.handle;
+    t.fileName = reserved.fileName;
+    t.originalFileName = reserved.fileName;
+    t.filePath = destPath;
     if (acceptsRanges && total > 8 * 1024 * 1024) {
       // ---- Parallel chunked download (8MB chunks, 6 workers) ----
       const CHUNK = 8 * 1024 * 1024;
@@ -1309,20 +1613,19 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
               const res = await fetch(downloadUrl, {
                 headers: { ...reqHeaders, Range: `bytes=${start}-${end}` },
                 redirect: "follow",
+                signal: t._abortController.signal,
               });
-              if (!res.ok) throw new Error(`HTTP ${res.status}`);
-              activeWorkers++;
-              // Interstitial guard: never write HTML chunks into the file
+              const expectedRange = `bytes ${start}-${end}/${total}`;
+              if (res.status !== 206 || res.headers.get("content-range") !== expectedRange) {
+                await res.body?.cancel?.();
+                throw new Error("Google Drive did not honor the requested byte range");
+              }
               const rct = (res.headers.get("content-type") || "").toLowerCase();
-              if (rct.includes("text/html"))
-                throw new Error(
-                  "HTML interstitial on chunk request (session expired)",
-                );
-
-              // Stream the chunk straight to disk instead of buffering the
-              // whole 8MB via arrayBuffer(). Buffering caused the classic
-              // burst-then-zero speed pattern: fast fill -> idle while the
-              // next request set up -> write -> repeat.
+              if (rct.includes("text/html")) {
+                await res.body?.cancel?.();
+                throw new Error("HTML interstitial on chunk request (session expired)");
+              }
+              activeWorkers++;
               const reader = res.body.getReader();
               let pos = start;
               try {
@@ -1343,12 +1646,14 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
                 activeWorkers--;
                 await reader.cancel().catch(() => {});
               }
+              if (written !== end - start + 1) throw new Error("Google Drive returned a truncated range");
               break;
             } catch (err) {
               // Roll back partial progress when a chunk fails mid-stream and
               // gets retried from its start — otherwise downloadedBytes
               // double-counts and progress/ETA go haywire.
               downloadedBytes -= written;
+              if (t.state === "cancelled") break;
               if (attempt === 2) {
                 failed = true;
                 console.error(`GDrive chunk ${idx} failed:`, err.message);
@@ -1366,6 +1671,7 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
       const res = await fetch(downloadUrl, {
         headers: reqHeaders,
         redirect: "follow",
+        signal: t._abortController.signal,
       });
       if (!res.ok) throw new Error(`Google returned HTTP ${res.status}`);
       t.total = Number(res.headers.get("content-length")) || null;
@@ -1426,6 +1732,11 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
   } catch (error) {
     if (speedMeter) clearInterval(speedMeter);
     if (fileHandle) await fileHandle.close().catch(() => {});
+    if (t.state === "cancelled") {
+      await fsp.unlink(destPath).catch(() => {});
+      tasks.delete(taskId);
+      return;
+    }
     t.state = "error";
     t.error = error.message;
     t.speed = 0;
@@ -1435,14 +1746,20 @@ async function downloadGDriveFile(taskId, downloadUrl, cookie, fileName) {
 
 // 1. Download Endpoint (Direct URLs, GDrive & Magnet Links)
 app.post("/api/download", async (req, res) => {
+  const body = requestBody(req);
   const {
     url,
     fileName,
-    split = appConfig.defaultSplit,
-    maxConnectionPerServer = appConfig.defaultSplit,
     headers = {},
     category = "General",
-  } = req.body;
+  } = body;
+  const split = clampInt(body.split, 1, 16, clampInt(appConfig.defaultSplit, 1, 16, 16));
+  const maxConnectionPerServer = clampInt(
+    body.maxConnectionPerServer,
+    1,
+    16,
+    split,
+  );
   if (!url) return res.status(400).json({ error: "URL is required" });
 
   const rawUrl = String(url).trim();
@@ -1466,6 +1783,40 @@ app.post("/api/download", async (req, res) => {
   if (!urlCheck.ok) {
     return res.status(400).json({ error: urlCheck.error });
   }
+  if (!rawUrl.startsWith("magnet:?")) {
+    try {
+      await assertPublicHttpUrl(rawUrl);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+  }
+
+  // HLS playlists must go through the segment-merging engine. Posting an
+  // .m3u8 URL to aria2 just downloads the ~37KB text manifest and saves it
+  // with a video extension — which looked like "100MB video downloaded as
+  // 36KB". Route by path extension (and .m3u8 in query values used by some
+  // tokenized CDNs).
+  if (!rawUrl.startsWith("magnet:?")) {
+    let isHlsUrl = false;
+    try {
+      const parsed = new URL(rawUrl);
+      isHlsUrl =
+        /\.m3u8$/i.test(parsed.pathname) ||
+        /(?:^|[?&])(?:url|file|path)=[^&]*\.m3u8(?:[?&]|$)/i.test(parsed.search);
+    } catch {}
+    if (isHlsUrl) {
+      return startHlsDownload(
+        {
+          url: rawUrl,
+          fileName: fileName || "hls_video_" + Date.now() + ".mp4",
+          headers,
+          category: category === "General" ? "Videos" : category,
+          split: body.split,
+        },
+        res,
+      );
+    }
+  }
 
   const isMagnet = rawUrl.startsWith("magnet:?");
   let resolvedUrl = rawUrl;
@@ -1479,10 +1830,14 @@ app.post("/api/download", async (req, res) => {
   // CRITICAL: usercontent do NOT match "drive.google.com", so they used
   // to fall through to aria2, which saved Google's ~37KB HTML confirmation
   // page as the "file".
-  if (
-    !isMagnet &&
-    /((drive|docs)\.google\.com|drive\.usercontent\.google\.com)/i.test(rawUrl)
-  ) {
+  let isGDriveLink = false;
+  if (!isMagnet) {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      isGDriveLink = ["drive.google.com", "docs.google.com", "drive.usercontent.google.com"].includes(host);
+    } catch {}
+  }
+  if (isGDriveLink) {
     // Forward any browser cookies the caller (extension) captured — required
     // for signed-in / restricted files and one-time usercontent links.
     const incomingCookie = headers?.cookie || headers?.Cookie || null;
@@ -1499,6 +1854,7 @@ app.post("/api/download", async (req, res) => {
       fileName || gdrive.fileName || `gdrive_${Date.now()}.bin`,
     );
     const id = `gdrive-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const abortController = new AbortController();
     let gdriveCancelResolve;
     tasks.set(id, {
       id,
@@ -1509,13 +1865,25 @@ app.post("/api/download", async (req, res) => {
       progress: 0,
       downloaded: 0,
       total: null,
-      split: Math.min(16, Number(split) || 16),
-      category: "General",
+      split: clampInt(split, 1, 16, 16),
+      category,
       backend: "GDrive Engine",
       isGDrive: true,
       speed: 0,
       connections: 1,
+      _abortController: abortController,
       _cancelPromise: new Promise((r) => { gdriveCancelResolve = r; }),
+      _retry: {
+        endpoint: "/api/download",
+        payload: {
+          url: rawUrl,
+          fileName,
+          split,
+          maxConnectionPerServer,
+          headers,
+          category,
+        },
+      },
     });
     res.json({ id });
     broadcastTasks();
@@ -1554,7 +1922,7 @@ app.post("/api/download", async (req, res) => {
     if (cached !== null) {
       rangeSupported = cached;
     } else {
-      const probe = await fetch(rawUrl, {
+      const probe = await fetchPublicUrl(rawUrl, {
         method: "HEAD",
         headers: {
           "User-Agent": norm["User-Agent"],
@@ -1562,13 +1930,13 @@ app.post("/api/download", async (req, res) => {
           "Cache-Control": "no-cache",
           Pragma: "no-cache",
         },
-        signal: AbortSignal.timeout(8000),
-        redirect: "follow",
+        signal: AbortSignal.timeout(5000),
       });
       const accepts = String(
         probe.headers.get("accept-ranges") || "",
       ).toLowerCase();
       rangeSupported = probe.ok && accepts.includes("bytes");
+      probe.body?.cancel?.().catch?.(() => {});
       if (probeHost) setCachedRangeSupport(probeHost, !!rangeSupported);
     }
   } catch {
@@ -1666,14 +2034,13 @@ app.post("/api/download", async (req, res) => {
     opts["min-split-size"] = "1M"; // Smaller chunks = better parallel utilization
     opts["piece-length"] = "1M"; // Match min-split-size for finer parallelism
     opts["socket-recv-buffer-size"] = "4M";
-    opts["disk-cache"] = appConfig.diskCache;
     // NOTE: no stream-piece-selector override — aria2's default 'geom' gives best throughput
     opts["lowest-speed-limit"] = "0"; // Never auto-abort slow connections
     opts["max-tries"] = "8";
     opts["retry-wait"] = "1";
-    // Speed fix: cap concurrent HTTP connections per host so a single slow host
-    // doesn't starve other downloads sharing the same server
-    opts["max-overall-download-limit"] = "0";
+    // disk-cache and max-overall-download-limit are GLOBAL aria2 options and
+    // cannot be passed per-download; passing them makes aria2 reject addUri.
+    // They are configured once on the daemon in main.js instead.
     // NOTE: duplicate "max-connection-per-server" assignment and the
     // contradictory "auto-file-renaming": "false" that used to live here were
     // removed — both are set once above / in the task-resume path.
@@ -1686,28 +2053,32 @@ app.post("/api/download", async (req, res) => {
   if (isMagnet) {
     opts["allow-overwrite"] = "true";
     opts["auto-file-renaming"] = "false";
-    // Allow the prompt to tune bt-max-peers (50..200) per task; the renderer
-    // validates that range, but we clamp again defensively.
-    const peers = Number(maxConnectionPerServer) || Number(split) || 150;
-    if (Number.isFinite(peers) && peers >= 1 && peers <= 500) {
-      opts["bt-max-peers"] = String(Math.round(peers));
-    }
+    // Allow the prompt to tune bt-max-peers (50..200) per task. The Add modal
+    // sends the HTTP split value (1..16), so lift it into the healthy peer
+    // range instead of starving the swarm with 16 peers.
+    const rawPeers = Number(maxConnectionPerServer) || Number(split) || 150;
+    const peers = Number.isFinite(rawPeers)
+      ? Math.max(50, Math.min(500, Math.round(rawPeers)))
+      : 150;
+    opts["bt-max-peers"] = String(peers);
   }
 
   const ariaResult = await aria2Request("aria2.addUri", [[resolvedUrl], opts]);
   if (ariaResult?.result) {
     const entry = tasks.get(id);
-    if (entry) {
-      entry.aria2 = { gid: ariaResult.result };
-      entry.options = opts; // Exposed for the /ariang monitor page
-      entry.state = "managed-by-aria2";
+    if (!entry || entry.state === "cancelled") {
+      await aria2Request("aria2.forceRemove", [ariaResult.result]);
+      await aria2Request("aria2.removeDownloadResult", [ariaResult.result]);
+      return res.status(409).json({ error: "Download was cancelled before startup completed." });
     }
+    entry.aria2 = { gid: ariaResult.result };
+    entry.options = opts;
+    entry.state = "managed-by-aria2";
   } else {
-    const entry = tasks.get(id);
-    if (entry) {
-      entry.state = "failed";
-      entry.error = ariaResult?.error?.message || "Failed to start in engine";
-    }
+    tasks.delete(id);
+    return res.status(502).json({
+      error: ariaResult?.error?.message || "Failed to start in aria2",
+    });
   }
 
   broadcastTasks();
@@ -1716,7 +2087,7 @@ app.post("/api/download", async (req, res) => {
 
 // 2. Local Torrent File Handler
 app.post("/api/torrent", async (req, res) => {
-  const { torrentBase64, fileName, category = "Torrents" } = req.body;
+  const { torrentBase64, fileName, category = "Torrents" } = requestBody(req);
   if (!torrentBase64)
     return res.status(400).json({ error: "Torrent data required" });
 
@@ -1737,6 +2108,7 @@ app.post("/api/torrent", async (req, res) => {
     backend: "aria2",
     speed: 0,
     connections: 0,
+    _torrentBase64: torrentBase64,
   });
 
   // In server.js inside app.post('/api/download') and app.post('/api/torrent')
@@ -1755,7 +2127,8 @@ app.post("/api/torrent", async (req, res) => {
     "bt-tracker-connect-timeout": "10",
     "bt-tracker-interval": "60",
     "bt-enable-hook-after-hash-check": "true",
-    "max-overall-download-limit": "0",
+    // max-overall-download-limit is a daemon-wide option (set in main.js);
+    // max-download-limit is legitimately per-download.
     "max-download-limit": "0",
     // Leave the peer speed hint unset. A fabricated 10M value can make aria2
     // overestimate the swarm and behave poorly on slow or private torrents.
@@ -1766,7 +2139,7 @@ app.post("/api/torrent", async (req, res) => {
     "bt-detach-seed-only": "true", // Don't count seeding torrents against download slots
     "follow-torrent": "true", // Follow magnet metadata -> real payload
     "allow-overwrite": "true",
-    "auto-file-renaming": "true",
+    "auto-file-renaming": "false",
     "file-allocation": "none", // Start downloading immediately, no pre-alloc stall
     "max-connection-per-server": "16",
   };
@@ -1778,17 +2151,19 @@ app.post("/api/torrent", async (req, res) => {
   ]);
   if (ariaResult?.result) {
     const entry = tasks.get(id);
-    if (entry) {
-      entry.aria2 = { gid: ariaResult.result };
-      entry.options = opts;
-      entry.state = "managed-by-aria2";
+    if (!entry || entry.state === "cancelled") {
+      await aria2Request("aria2.forceRemove", [ariaResult.result]);
+      await aria2Request("aria2.removeDownloadResult", [ariaResult.result]);
+      return res.status(409).json({ error: "Torrent was cancelled before startup completed." });
     }
+    entry.aria2 = { gid: ariaResult.result };
+    entry.options = opts;
+    entry.state = "managed-by-aria2";
   } else {
-    const entry = tasks.get(id);
-    if (entry) {
-      entry.state = "failed";
-      entry.error = ariaResult?.error?.message || "Invalid .torrent file";
-    }
+    tasks.delete(id);
+    return res.status(502).json({
+      error: ariaResult?.error?.message || "Invalid .torrent file",
+    });
   }
 
   broadcastTasks();
@@ -1798,29 +2173,67 @@ app.post("/api/torrent", async (req, res) => {
 // 3. Task Action Controls (Pause / Resume / Cancel + Hard File Cleanup)
 app.post("/api/task/:id/pause", async (req, res) => {
   const t = tasks.get(req.params.id);
-  if (!t) return res.json({ ok: false });
+  if (!t) return res.status(404).json({ ok: false, error: "Task not found" });
+  if (TERMINAL_STATES.has(t.state)) {
+    return res.status(409).json({ ok: false, error: "Task is already finished" });
+  }
 
   if (t.isHls || t.isGDrive) {
     // Native engines: workers check t.state each loop iteration
     t.state = "paused";
     t.speed = 0;
+    t.eta = null;
   } else if (t.aria2?.gid) {
-    await aria2Request("aria2.forcePause", [t.aria2.gid]);
+    const paused = await aria2Request("aria2.forcePause", [t.aria2.gid]);
+    if (!paused?.result) {
+      return res.status(502).json({
+        ok: false,
+        error: paused?.error?.message || "aria2 could not pause this task",
+      });
+    }
     t.state = "paused";
     t.speed = 0;
+    t.eta = null;
+  } else {
+    return res.status(409).json({ ok: false, error: "Task has not started yet" });
   }
   broadcastTasks();
   res.json({ ok: true });
 });
 
-// In server.js replace app.post('/api/task/:id/resume') with:
+// Retry a failed native-engine task (HLS / GDrive) by re-submitting its
+// original request through the public endpoint. The worker that errored has
+// already exited, so flipping state alone would hang forever.
+async function retryNativeTask(t) {
+  if (!t._retry?.endpoint || !t._retry?.payload) {
+    return { ok: false, error: "This task cannot be restarted. Please add the link again." };
+  }
+  const response = await fetch(`http://127.0.0.1:${port}${t._retry.endpoint}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(t._retry.payload),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !result.id) {
+    return { ok: false, error: result.error || `Retry failed (HTTP ${response.status})` };
+  }
+  tasks.delete(t.id);
+  broadcastTasks();
+  return { ok: true, id: result.id };
+}
+
 app.post("/api/task/:id/resume", async (req, res) => {
   const t = tasks.get(req.params.id);
   if (!t) return res.json({ ok: false });
 
   if (t.isHls || t.isGDrive) {
-    // Native engines: workers check t.state each loop iteration
-    t.state = "downloading";
+    if (t.state === "paused") {
+      t.state = "downloading";
+    } else if (t.state === "error" || t.state === "failed") {
+      const retried = await retryNativeTask(t);
+      if (!retried.ok) return res.status(502).json(retried);
+      return res.json({ ok: true, id: retried.id });
+    }
   } else if (t.state === "error" || t.state === "failed") {
     // Re-queue aborted download with a fresh GID.
     // Retry fix: reuse the ORIGINAL options (Referer/Origin/cookies/UA) — the
@@ -1837,19 +2250,26 @@ app.post("/api/task/:id/resume", async (req, res) => {
       "max-connection-per-server": String(t.maxConnectionPerServer || 16),
       "min-split-size": "1M",
       "socket-recv-buffer-size": "4M",
-      "disk-cache": appConfig.diskCache,
       "lowest-speed-limit": "0",
       "max-tries": "8",
       "retry-wait": "1",
     };
+    if (t.isTorrent && !/^magnet:/i.test(t.url || "")) delete opts.out;
     // Never resume into a renamed copy if the partial file still exists
     opts["auto-file-renaming"] = "false";
 
-    const ariaResult = await aria2Request("aria2.addUri", [[t.url], opts]);
+    const ariaResult = t._torrentBase64
+      ? await aria2Request("aria2.addTorrent", [t._torrentBase64, [], opts])
+      : await aria2Request("aria2.addUri", [[t.url], opts]);
     if (ariaResult?.result) {
       t.aria2 = { gid: ariaResult.result };
       t.state = "managed-by-aria2";
       t.error = null;
+    } else {
+      return res.status(502).json({
+        ok: false,
+        error: ariaResult?.error?.message || "Could not restart download in aria2",
+      });
     }
   } else if (t.aria2?.gid) {
     await aria2Request("aria2.unpause", [t.aria2.gid]);
@@ -1866,24 +2286,34 @@ async function bulkSend(action) {
   for (const t of tasks.values()) {
     try {
       if (action === "pause") {
-        if (t.isHls || t.isGDrive) {
+        if (TERMINAL_STATES.has(t.state)) {
+          out.skipped++;
+        } else if (t.isHls || t.isGDrive) {
           // Workers self-poll t.state, just flip the flag
           if (t.state === "downloading" || t.state === "active" || t.state === "managed-by-aria2") {
             t.state = "paused";
             t.speed = 0;
+            t.eta = null;
             out.ok++;
           } else out.skipped++;
         } else if (t.aria2?.gid) {
-          await aria2Request("aria2.forcePause", [t.aria2.gid]);
-          t.state = "paused";
-          t.speed = 0;
-          out.ok++;
+          const paused = await aria2Request("aria2.forcePause", [t.aria2.gid]);
+          if (paused?.result) {
+            t.state = "paused";
+            t.speed = 0;
+            t.eta = null;
+            out.ok++;
+          } else out.failed++;
         } else out.skipped++;
       } else if (action === "resume") {
         if (t.isHls || t.isGDrive) {
           if (t.state === "paused") {
             t.state = "downloading";
             out.ok++;
+          } else if (t.state === "error" || t.state === "failed") {
+            const retried = await retryNativeTask(t);
+            if (retried.ok) out.ok++;
+            else out.failed++;
           } else out.skipped++;
         } else if (t.state === "error" || t.state === "failed") {
           // Re-queue with same options as the per-task resume path
@@ -1898,13 +2328,15 @@ async function bulkSend(action) {
             "max-connection-per-server": String(t.maxConnectionPerServer || 16),
             "min-split-size": "1M",
             "socket-recv-buffer-size": "4M",
-            "disk-cache": appConfig.diskCache,
             "lowest-speed-limit": "0",
             "max-tries": "8",
             "retry-wait": "1",
             "auto-file-renaming": "false",
           };
-          const ariaResult = await aria2Request("aria2.addUri", [[t.url], opts]);
+          if (t.isTorrent && !/^magnet:/i.test(t.url || "")) delete opts.out;
+          const ariaResult = t._torrentBase64
+            ? await aria2Request("aria2.addTorrent", [t._torrentBase64, [], opts])
+            : await aria2Request("aria2.addUri", [[t.url], opts]);
           if (ariaResult?.result) {
             t.aria2 = { gid: ariaResult.result };
             t.state = "managed-by-aria2";
@@ -1940,7 +2372,8 @@ app.post("/api/completed/clear", async (_req, res) => {
       t.state === "complete" ||
       t.state === "error" ||
       t.state === "failed" ||
-      t.state === "cancelled"
+      t.state === "cancelled" ||
+      t.state === "removed"
     ) {
       tasks.delete(id);
       removed++;
@@ -1955,77 +2388,107 @@ app.post("/api/task/:id/cancel", async (req, res) => {
   const t = tasks.get(id);
   if (!t) return res.json({ ok: true });
 
-  // CRITICAL: Mark the task as cancelled BEFORE calling aria2 operations
-  // so the polling loop (400ms interval) sees the cancelled flag and skips it
+  const gid = t.aria2?.gid;
+
+  // Finished/failed tasks: this is "remove from list", never delete the file.
+  if (TERMINAL_STATES.has(t.state)) {
+    if (gid) {
+      await aria2Request("aria2.removeDownloadResult", [gid]).catch(() => {});
+    }
+    tasks.delete(id);
+    broadcastTasks();
+    return res.json({ ok: true, removed: true });
+  }
+
+  const previousState = t.state;
   t.state = "cancelled";
   t.speed = 0;
+  t._abortController?.abort();
 
-  const gid = t.aria2?.gid;
   if (gid) {
-    await aria2Request("aria2.forceRemove", [gid]);
-    await aria2Request("aria2.removeDownloadResult", [gid]);
-  }
-
-  // CRITICAL: signal native engines (HLS / GDrive) to stop BEFORE deleting
-  // files — their workers poll t.state each loop iteration, so without this
-  // they kept downloading in the background and raced the unlink below.
-  if (t.isHls || t.isGDrive) {
-    // Wait for the worker to truly exit instead of guessing with a timer.
-    // Capped at 5s so a stuck fetch can't stall the cancel UI forever.
-    if (t._cancelPromise) {
-      await Promise.race([
-        t._cancelPromise,
-        new Promise((r) => setTimeout(r, 5000)),
-      ]);
-    }
-  }
-
-  // Delete incomplete / partial files from disk
-  const targetDir = appConfig.downloadDir;
-  const base = t.fileName;
-  try {
-    const files = await fsp.readdir(targetDir);
-    for (const f of files) {
-      if (f === base || f.startsWith(base + ".") || f.startsWith(id)) {
-        await fsp.unlink(path.join(targetDir, f)).catch(() => {});
+    const removed = await aria2Request("aria2.forceRemove", [gid]);
+    if (!removed?.result) {
+      // GID may already be gone from aria2's active list — treat that as
+      // removed instead of blocking the user from clearing the row.
+      const errCode = String(removed?.error?.code ?? "");
+      if (errCode !== "1" && errCode !== "3") {
+        t.state = previousState;
+        return res.status(502).json({
+          ok: false,
+          error: removed?.error?.message || "aria2 could not cancel this task",
+        });
       }
     }
-  } catch {}
+    await aria2Request("aria2.removeDownloadResult", [gid]).catch(() => {});
+  }
 
-  // Remove completely from task list
+  if ((t.isHls || t.isGDrive) && t._cancelPromise) await t._cancelPromise;
+
+  if (t.filePath) {
+    const safe = resolveInsideDownloadDir(appConfig.downloadDir, path.basename(t.filePath));
+    if (safe) await fsp.unlink(safe).catch(() => {});
+  } else if (gid) {
+    const targetDir = t.options?.dir || appConfig.downloadDir;
+    const target = resolveInsideDownloadDir(targetDir, t.fileName);
+    if (target) {
+      await fsp.unlink(target).catch(() => {});
+      await fsp.unlink(`${target}.aria2`).catch(() => {});
+    }
+  }
+
   tasks.delete(id);
   broadcastTasks();
   res.json({ ok: true });
 });
 
 // 4. WebSocket Broadcast
+let lastBroadcastPayload = "";
 function broadcastTasks() {
+  if (wss.clients.size === 0) return;
   const data = JSON.stringify({
     type: "TASKS_UPDATE",
-    tasks: [...tasks.values()],
+    tasks: [...tasks.values()].map(publicTask),
   });
+  if (data === lastBroadcastPayload) return;
+  lastBroadcastPayload = data;
   wss.clients.forEach((c) => {
-    if (c.readyState === 1) c.send(data);
+    if (c.readyState === 1 && c.bufferedAmount < 1024 * 1024) c.send(data);
   });
 }
 
 wss.on("connection", (ws) => {
+  lastBroadcastPayload = "";
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("error", () => {});
   ws.send(
-    JSON.stringify({ type: "TASKS_UPDATE", tasks: [...tasks.values()] }),
+    JSON.stringify({ type: "TASKS_UPDATE", tasks: [...tasks.values()].map(publicTask) }),
   );
 });
+
+// Reap dead WebSocket clients so broadcasts don't accumulate zombies.
+setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) return ws.terminate();
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  });
+}, 30_000).unref();
 
 // Reconciliation: when LSDM restarts, in-memory `tasks` is empty even though
 // aria2 auto-resumed everything from --save-session. Without this, the user
 // sees "0 downloads" while aria2 is happily chewing through 4GB. We pull the
 // active aria2 task list on boot, attach a `tasks` entry per recovered GID,
 // and let the normal polling loop fill in live stats.
-async function syncTasksFromAria2BootOnce() {
+async function syncTasksFromAria2BootOnce(attempt = 0) {
   try {
     // aria2 returns active+waiting+done. We only care about non-terminal
     // ones; anything in the "removed" list gets reaped on the next GC pass.
     const resp = await aria2Request("aria2.getGlobalStat");
-    if (!resp?.result) return;
+    if (!resp?.result) {
+      if (attempt < 15) setTimeout(() => syncTasksFromAria2BootOnce(attempt + 1), 1000).unref();
+      return;
+    }
     const numActive = Number(resp.result.numActive) || 0;
     const numWaiting = Number(resp.result.numWaiting) || 0;
     const total = numActive + numWaiting;
@@ -2040,6 +2503,7 @@ async function syncTasksFromAria2BootOnce() {
          "connections", "bittorrent", "files", "numSeeders", "dir", "followedBy"],
       ]),
       aria2Request("aria2.tellWaiting", [
+        0,
         1000,
         ["gid", "status", "totalLength", "completedLength", "downloadSpeed",
          "connections", "bittorrent", "files", "numSeeders", "dir", "followedBy"],
@@ -2056,13 +2520,14 @@ async function syncTasksFromAria2BootOnce() {
           ? path.basename(s.files[0].path)
           : "downloaded.file";
         const safeName = sanitizeFileName(firstFile);
+        const recoveredName = sanitizeFileName(s.bittorrent?.info?.name || safeName);
         const id = `task-${gid}`;
         tasks.set(id, {
           id,
           gid, // legacy alias; harmless and used by lookup helpers
           url: s.bittorrent?.info?.name || firstFile,
-          fileName: s.bittorrent?.info?.name || safeName,
-          originalFileName: s.bittorrent?.info?.name || safeName,
+          fileName: recoveredName,
+          originalFileName: recoveredName,
           state: s.status || "active",
           progress: s.totalLength
             ? Math.round((Number(s.completedLength) / Number(s.totalLength)) * 100)
@@ -2095,45 +2560,39 @@ setTimeout(syncTasksFromAria2BootOnce, 600).unref();
 // Performance fix: poll all aria2 tasks in parallel batches of 20 at a time
 // instead of sequentially (one await per task). Maintains the 400ms tick but
 // reduces wall-clock time from N*~40ms to ~40ms total even with 100 tasks.
+let pollRunning = false;
 setInterval(async () => {
-  const activeTasks = [...tasks.values()].filter((t) => t.aria2?.gid && t.state !== "cancelled");
-  if (activeTasks.length === 0) return;
+  if (pollRunning) return;
+  pollRunning = true;
+  try {
+    // Only poll tasks that can still change. Terminal tasks were previously
+    // polled forever, generating an RPC + full WS broadcast every 400ms even
+    // when the app was completely idle.
+    const activeTasks = [...tasks.values()].filter(
+      (t) => t.aria2?.gid && !TERMINAL_STATES.has(t.state),
+    );
+    if (activeTasks.length === 0) return;
 
-  // Honour the cancelled flag: if the cancel endpoint already set this
-  // task to cancelled, don't overwrite it with stale aria2 state
-  const cancelledGids = new Set(
-    [...tasks.values()].filter((t) => t.state === "cancelled").map((t) => t.aria2?.gid).filter(Boolean)
-  );
-
-  const secret = getAria2Secret();
-  const fields = [
+    const fields = [
     "status", "totalLength", "completedLength", "downloadSpeed",
     "connections", "bittorrent", "files", "numSeeders",
     "followedBy", "errorMessage", "errorCode",
   ];
 
-  // Promise pool — run at most 20 concurrent RPC calls
-  const pool = [];
-  for (const t of activeTasks) {
-    if (cancelledGids.has(t.aria2.gid)) continue;
-    pool.push(
-      aria2Request("aria2.tellStatus", [
-        t.aria2.gid,
-        fields,
-      ]).then((resp) => ({ gid: t.aria2.gid, s: resp?.result }))
-    );
-  }
+    const statusByGid = new Map();
+    for (let index = 0; index < activeTasks.length; index += 20) {
+      const batch = activeTasks.slice(index, index + 20);
+      const results = await Promise.all(batch.map(async (task) => ({
+        gid: task.aria2.gid,
+        response: await aria2Request("aria2.tellStatus", [task.aria2.gid, fields]),
+      })));
+      for (const item of results) statusByGid.set(item.gid, item.response?.result || null);
+    }
 
-  // Collect results from parallel pool
-  const results = await Promise.allSettled(pool);
-
-  for (const t of activeTasks) {
-    if (t.state === "cancelled") continue;
-    const settled = results.find(
-      (r) => r.status === "fulfilled" && r.value?.gid === t.aria2.gid
-    );
-    const s = settled?.status === "fulfilled" ? settled.value?.s : null;
-    if (!s) continue;
+    for (const t of activeTasks) {
+      if (t.state === "cancelled") continue;
+      const s = statusByGid.get(t.aria2.gid);
+      if (!s) continue;
 
     if (s.followedBy && s.followedBy.length > 0) {
       t.aria2.gid = s.followedBy[0];
@@ -2174,23 +2633,33 @@ setInterval(async () => {
       } else {
         t.error = s.errorMessage;
       }
+    } else if (t.error) {
+      t.error = null;
     }
 
     if (s.bittorrent?.info?.name) {
-      t.fileName = s.bittorrent.info.name;
-      t.originalFileName = s.bittorrent.info.name;
+      const safeTorrentName = sanitizeFileName(s.bittorrent.info.name);
+      if (safeTorrentName !== t.fileName) {
+        t.fileName = safeTorrentName;
+        t.originalFileName = safeTorrentName;
+        t.fileNameRevision = (t.fileNameRevision ?? 0) + 1;
+      }
       t.isTorrent = true;
-      t.fileNameRevision = (t.fileNameRevision ?? 0) + 1;
     } else if (Array.isArray(s.files) && s.files[0]?.path) {
-      const resolved = path.basename(s.files[0].path);
-      if (resolved && resolved !== "download") {
-        if (resolved !== t.fileName) t.fileNameRevision = (t.fileNameRevision ?? 0) + 1;
+      const resolved = sanitizeFileName(path.basename(s.files[0].path));
+      if (resolved && resolved !== t.fileName) {
         t.fileName = resolved;
+        t.fileNameRevision = (t.fileNameRevision ?? 0) + 1;
       }
     }
   }
 
-  broadcastTasks();
+    broadcastTasks();
+  } catch (error) {
+    console.warn("[lsdm] aria2 polling loop failed:", error?.message || error);
+  } finally {
+    pollRunning = false;
+  }
 }, 400);
 
 server.on("error", (err) => {
@@ -2206,9 +2675,26 @@ server.on("error", (err) => {
   }
 });
 
+function applySavedSpeedLimit(attempt = 0) {
+  const bytes = Number(appConfig.speedLimit) || 0;
+  if (bytes <= 0) return;
+  aria2Request("aria2.changeGlobalOption", [
+    { "max-overall-download-limit": `${bytes}` },
+  ])
+    .then((resp) => {
+      if (resp?.error && attempt < 12) {
+        setTimeout(() => applySavedSpeedLimit(attempt + 1), 1000);
+      }
+    })
+    .catch(() => {
+      if (attempt < 12) setTimeout(() => applySavedSpeedLimit(attempt + 1), 1000);
+    });
+}
+
 // Bind host is overridable (HOST=0.0.0.0 for the Docker image) — defaults to loopback for local use.
 server.listen(port, process.env.HOST || "127.0.0.1", () => {
   console.log(`LSDM Server running at http://${process.env.HOST || "127.0.0.1"}:${port}`);
+  applySavedSpeedLimit();
   if (!process.env.ARIA2_SECRET && !STANDALONE) {
     console.warn(
       "[LSDM] ARIA2_SECRET is not set yet. Download requests will wait for Electron to start aria2.",

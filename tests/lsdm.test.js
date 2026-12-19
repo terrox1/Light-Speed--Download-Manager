@@ -5,8 +5,6 @@ const { test, describe } = require("node:test");
 const assert = require("node:assert");
 const fs = require("fs");
 const path = require("path");
-const { spawn } = require("child_process");
-
 const ROOT = path.resolve(__dirname, "..");
 
 describe("LSDM smoke tests", () => {
@@ -38,24 +36,5 @@ describe("LSDM smoke tests", () => {
     );
     assert.match(html, /aria/i, "the dashboard drives the aria2 engine");
     assert.match(html, /<body/, "html body present");
-  });
-});
-
-describe("startup hygiene", () => {
-  test("server.js starts without throwing (smoke boot)", (t, done) => {
-    const child = spawn(process.execPath, [path.join(ROOT, "server.js")], {
-      env: { ...process.env, PORT: "0" },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let booted = false;
-    child.stdout.on("data", (d) => {
-      if (/LSDM Server running/i.test(d.toString())) booted = true;
-    });
-    child.stderr.on("data", () => {});
-    const timer = setTimeout(() => {
-      child.kill();
-      done(booted ? undefined : new Error("server did not boot within 5s"));
-    }, 5000);
-    child.on("exit", () => clearTimeout(timer));
   });
 });

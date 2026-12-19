@@ -6,6 +6,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -44,6 +45,10 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Install aria2 (bundled in installer)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File tools/install-aria2.ps1
 
       - name: Build Windows installer
         run: npm run dist
@@ -130,52 +135,49 @@ jobs:
       - name: Upload all installers to GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             release/**/*.exe
             release/**/*.dmg
             release/**/*.AppImage
           body: |
-            # Light Speed Download Manager Release ${{ github.ref_name }}
-            
+            # LSDM — Light Speed Download Manager ${{ github.ref_name }}
+
+            Multi-connection downloads, HLS/M3U8 video saving, BitTorrent, Google Drive support, a browser extension, and six UI themes.
+
             ## 📦 Downloads
-            
-            ### Windows
-            - `LSDM Setup.exe` - Windows Installer (64-bit)
-            
-            ### macOS
-            - `LSDM.dmg` - macOS Application (Intel & Apple Silicon)
-            
-            ### Linux
-            - `LSDM.AppImage` - Linux Executable (AppImage format)
-            
-            ## 🎯 Installation Instructions
-            
-            **Windows:**
-            1. Download `LSDM Setup.exe`
-            2. Double-click to run the installer
-            3. Follow the setup wizard
-            4. Launch LSDM from Start Menu
-            
-            **macOS:**
-            1. Download `LSDM.dmg`
-            2. Open the DMG file
-            3. Drag LSDM to Applications folder
-            4. Launch from Applications
-            
-            **Linux:**
-            1. Download `LSDM.AppImage`
-            2. Make it executable: `chmod +x LSDM.AppImage`
-            3. Run: `./LSDM.AppImage`
-            
-            ## ✨ Features
-            - ⚡ Fast and efficient download management
-            - 🔄 Multi-threaded downloads
-            - 📊 Real-time progress tracking
-            - 💾 Resume capability
-            - 🛡️ Error handling and recovery
-            - 🚀 Cross-platform support
-            
+
+            - **Windows** — `LSDM Setup <version>.exe` (NSIS installer, x64, aria2 bundled)
+            - **macOS** — `LSDM-<version>.dmg` (Intel & Apple Silicon; install `aria2` via Homebrew or place `aria2c` in `tools/aria2/`)
+            - **Linux** — `LSDM-<version>.AppImage` (make executable with `chmod +x`; install `aria2` from your package manager)
+
+            ## 🎯 Installation
+
+            **Windows**
+            1. Download the setup `.exe` and run it.
+            2. Choose the install folder and finish the wizard.
+            3. Launch **LSDM** from the Start Menu or desktop shortcut.
+
+            **macOS**
+            1. Open the `.dmg` and drag **LSDM** into Applications.
+            2. First launch: right-click → Open (builds are unsigned).
+
+            **Linux**
+            1. `chmod +x LSDM-*.AppImage`
+            2. Run `./LSDM-*.AppImage`
+
+            ## ✨ Highlights
+
+            - ⚡ Up to 16 parallel connections per file via aria2 RPC
+            - 🎬 HLS (.m3u8) engine with AES-128 decryption and 32+ parallel segment workers
+            - 🧲 BitTorrent / magnet support
+            - 📁 Google Drive interstitial + cookie handling
+            - 🧩 Chrome/Edge extension — media sniffer, download capture, batch sender
+            - 🎨 Six themes, live speed sparkline, global speed limit, search/sort, compact rows, batch add, toast notifications
+            - 📂 Open downloads folder, copy source link, completion notifications
+
             ## 🐛 Bug Reports & Feature Requests
-            Please open an issue on [GitHub Issues](https://github.com/terrox1/Light-Speed--Download-Manager/issues)
-            
-            Thank you for using LSDM! 🙏
+
+            Please open an issue on [GitHub Issues](https://github.com/terrox1/Light-Speed--Download-Manager/issues).
+
+            Thank you for using LSDM! ⚡

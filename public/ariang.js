@@ -19,11 +19,11 @@ async function fetchAria2Status() {
 async function fetchStatus() {
   try {
     const r = await fetch('/api/status');
-    if (!r.ok) return [];
+    if (!r.ok) return null;
     const tasks = await r.json();
     return tasks.filter(t => t.backend === 'aria2');
   } catch (e) {
-    return [];
+    return null;
   }
 }
 
@@ -87,7 +87,7 @@ function buildRow(t) {
           <input type="number" min="1" max="64" class="aria-split" style="width:80px; margin-top:4px;" />
         </label>
         <label style="display:inline-flex; flex-direction:column; align-items:flex-start; font-size:0.9rem; color:#8c9bbd;">Connections
-          <input type="number" min="1" max="64" class="aria-maxconn" style="width:80px; margin-top:4px;" />
+          <input type="number" min="1" max="16" class="aria-maxconn" style="width:80px; margin-top:4px;" />
         </label>
         <button class="aria-update" data-gid="${esc(t.aria2?.gid || '')}">Update</button>
       </div>
@@ -96,6 +96,7 @@ function buildRow(t) {
   `;
   return {
     row,
+    updatedAt: 0,
     name: row.querySelector('.task-name'),
     state: row.querySelector('.task-state'),
     fill: row.querySelector('.progress-fill'),
@@ -116,77 +117,122 @@ function buildRow(t) {
 }
 
 // Delegated handlers — attached once
+async function postAction(url, body) {
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.ok === false) {
+      alert(data.error || `Action failed (HTTP ${resp.status})`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    alert(`Network error: ${err.message}`);
+    return false;
+  }
+}
+
 document.getElementById('list').addEventListener('click', async (e) => {
   const btn = e.target.closest('button');
   if (!btn) return;
   // Update/Debug buttons carry data-gid; fall back to the row's gid just in case
   const gid = btn.dataset.gid || btn.closest('.task')?.dataset.gid;
   if (!gid) return;
+  let ok = false;
 
   if (btn.classList.contains('aria-pause')) {
-    await fetch(`/api/aria2/${gid}/pause`, { method: 'POST' });
-    setTimeout(loop, 500);
+    ok = await postAction(`/api/aria2/${gid}/pause`);
   } else if (btn.classList.contains('aria-resume')) {
-    await fetch(`/api/aria2/${gid}/resume`, { method: 'POST' });
-    setTimeout(loop, 500);
+    ok = await postAction(`/api/aria2/${gid}/resume`);
   } else if (btn.classList.contains('aria-cancel')) {
     if (!confirm('Cancel download and remove partial files?')) return;
-    await fetch(`/api/aria2/${gid}/cancel`, { method: 'POST' });
-    setTimeout(loop, 500);
+    ok = await postAction(`/api/aria2/${gid}/cancel`);
   } else if (btn.classList.contains('aria-update')) {
     const wrap = btn.closest('.task');
-    const split = Number(wrap.querySelector('.aria-split')?.value) || null;
-    const maxConnectionPerServer = Number(wrap.querySelector('.aria-maxconn')?.value) || null;
-    await fetch(`/api/aria2/${gid}/options`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ split, maxConnectionPerServer })
-    });
-    setTimeout(loop, 500);
+    const splitRaw = wrap.querySelector('.aria-split')?.value;
+    const maxRaw = wrap.querySelector('.aria-maxconn')?.value;
+    const split = splitRaw ? Number(splitRaw) : null;
+    const maxConnectionPerServer = maxRaw ? Number(maxRaw) : null;
+    const refs = rowCache.get(gid);
+    if (refs) refs.updatedAt = Date.now();
+    ok = await postAction(`/api/aria2/${gid}/options`, { split, maxConnectionPerServer });
   } else if (btn.classList.contains('aria-debug')) {
-    const resp = await fetch(`/api/aria2/task/${gid}`);
-    if (!resp.ok) {
-      alert('Failed to fetch aria2 debug info');
-      return;
+    try {
+      const resp = await fetch(`/api/aria2/task/${gid}`);
+      if (!resp.ok) {
+        alert('Failed to fetch aria2 debug info');
+        return;
+      }
+      const data = await resp.json();
+      const debugText = JSON.stringify(data, null, 2);
+      const debugWindow = window.open('', '_blank', 'width=900,height=600,scrollbars=yes');
+      if (debugWindow) {
+        debugWindow.document.open();
+        debugWindow.document.write(
+          `<!doctype html><title>aria2 ${esc(gid)}</title><body style="background:#0b0f1f;color:#22e8ff;margin:0;"><pre style="padding:16px;white-space:pre-wrap;word-break:break-word;">${esc(debugText)}</pre></body>`,
+        );
+        debugWindow.document.close();
+      } else {
+        alert(debugText);
+      }
+    } catch (err) {
+      alert(`Failed to fetch aria2 debug info: ${err.message}`);
     }
-    const data = await resp.json();
-    const debugText = JSON.stringify(data, null, 2);
-    const debugWindow = window.open('', '_blank', 'width=900,height=600,scrollbars=yes');
-    if (debugWindow) {
-      debugWindow.document.write(`<pre style="background:#0b0f1f;color:#22e8ff;padding:16px;">${esc(debugText)}</pre>`);
-    } else {
-      alert(esc(debugText));
-    }
+    return;
   }
+  if (ok) setTimeout(loop, 500);
 });
+
+function taskKey(t) {
+  return t.aria2?.gid || `id:${t.id}`;
+}
 
 function render(tasks, aria2Status) {
   const el = document.getElementById('list');
+  let placeholder = document.getElementById('aria2-empty');
 
-  // Remove rows for finished/removed tasks
-  const visibleGids = new Set(tasks.map(t => t.aria2?.gid).filter(Boolean));
-  for (const [gid, refs] of rowCache) {
-    if (!visibleGids.has(gid)) {
-      refs.row.remove();
-      rowCache.delete(gid);
-    }
-  }
-
-  if (!tasks || tasks.length === 0) {
-    el.innerHTML = aria2Status && aria2Status.available
-      ? '<p>No aria2-managed downloads yet. Start a download from the main UI or extension.</p>'
-      : '<p>No aria2-managed downloads yet. Aria2 is not connected.</p>';
+  if (!tasks) {
+    // /api/status request failed — keep existing rows instead of wiping them.
     return;
   }
 
-  tasks.forEach(t => {
-    const gid = t.aria2?.gid;
-    if (!gid) return;
+  // Remove rows for finished/removed tasks
+  const visibleKeys = new Set(tasks.map(taskKey));
+  for (const [key, refs] of rowCache) {
+    if (!visibleKeys.has(key)) {
+      refs.row.remove();
+      rowCache.delete(key);
+    }
+  }
 
-    let refs = rowCache.get(gid);
+  if (tasks.length === 0) {
+    for (const [, refs] of rowCache) refs.row.remove();
+    rowCache.clear();
+    if (!placeholder) {
+      placeholder = document.createElement('p');
+      placeholder.id = 'aria2-empty';
+      el.appendChild(placeholder);
+    }
+    const msg = aria2Status && aria2Status.available
+      ? 'No aria2-managed downloads yet. Start a download from the main UI or extension.'
+      : 'No aria2-managed downloads yet. Aria2 is not connected.';
+    if (placeholder.textContent !== msg) placeholder.textContent = msg;
+    return;
+  }
+  if (placeholder) placeholder.remove();
+
+  tasks.forEach(t => {
+    const gid = t.aria2?.gid || '';
+    const key = taskKey(t);
+
+    let refs = rowCache.get(key);
     if (!refs) {
       refs = buildRow(t);
-      rowCache.set(gid, refs);
+      rowCache.set(key, refs);
       el.appendChild(refs.row);
     }
 
@@ -231,23 +277,25 @@ function render(tasks, aria2Status) {
     }
 
     refs.speedEl.textContent = speedStr(speed);
-    refs.gidEl.textContent = gid;
+    refs.gidEl.textContent = gid || 'pending…';
 
-    // Buttons only rebuilt when state changes
-    const stateKey = t.state || '';
+    // Buttons only rebuilt when state or gid changes
+    const stateKey = `${gid}|${t.state || ''}`;
     if (refs.buttons.dataset.state !== stateKey) {
       refs.buttons.dataset.state = stateKey;
-      refs.buttons.innerHTML =
-        `<button data-gid="${esc(gid)}" class="aria-pause">Pause</button> ` +
-        `<button data-gid="${esc(gid)}" class="aria-resume">Resume</button> ` +
-        `<button data-gid="${esc(gid)}" class="aria-cancel">Cancel</button>`;
+      refs.buttons.innerHTML = gid
+        ? `<button data-gid="${esc(gid)}" class="aria-pause">Pause</button> ` +
+          `<button data-gid="${esc(gid)}" class="aria-resume">Resume</button> ` +
+          `<button data-gid="${esc(gid)}" class="aria-cancel">Cancel</button>`
+        : 'Waiting for aria2…';
     }
 
-    // Inputs only set when not focused (avoid fighting the user's typing)
-    if (document.activeElement !== refs.splitInput && Number(refs.splitInput.value) !== splitCount) {
+    // Inputs only set when not focused and not just updated by the user
+    const recentlyUpdated = refs.updatedAt && Date.now() - refs.updatedAt < 2500;
+    if (!recentlyUpdated && document.activeElement !== refs.splitInput && Number(refs.splitInput.value) !== splitCount) {
       refs.splitInput.value = splitCount;
     }
-    if (document.activeElement !== refs.maxConnInput && Number(refs.maxConnInput.value) !== maxConn) {
+    if (!recentlyUpdated && document.activeElement !== refs.maxConnInput && Number(refs.maxConnInput.value) !== maxConn) {
       refs.maxConnInput.value = maxConn;
     }
     refs.splitInput.dataset.gid = gid;
@@ -255,20 +303,34 @@ function render(tasks, aria2Status) {
   });
 }
 
+let loopBusy = false;
 async function loop() {
-  const aria2Status = await fetchAria2Status();
-  const statusEl = document.getElementById('aria2-status');
-  if (!aria2Status.available) {
-    statusEl.innerHTML = '<strong>Aria2 status:</strong> unavailable. Make sure aria2 is running and RPC is enabled on http://127.0.0.1:6800/jsonrpc.';
-  } else {
-    const downloadSpeed = Number(aria2Status.global?.downloadSpeed) || 0;
-    const active = Number(aria2Status.global?.numActive) || 0;
-    const avgPerConn = active ? Math.round((downloadSpeed / active) * 10) / 10 : 0;
-    statusEl.innerHTML = `<strong>Aria2 status:</strong> connected. Download speed: ${speedStr(downloadSpeed)} / Upload: ${speedStr(Number(aria2Status.global?.uploadSpeed) || 0)} / Active tasks: ${active} / Avg per task: ${speedStr(avgPerConn)}`;
+  if (loopBusy) return;
+  if (document.hidden) return;
+  loopBusy = true;
+  try {
+    const [aria2Status, tasks] = await Promise.all([fetchAria2Status(), fetchStatus()]);
+    const statusEl = document.getElementById('aria2-status');
+    const statusText = !aria2Status.available
+      ? '<strong>Aria2 status:</strong> unavailable. Make sure aria2 is running and RPC is enabled on http://127.0.0.1:6800/jsonrpc.'
+      : (() => {
+          const downloadSpeed = Number(aria2Status.global?.downloadSpeed) || 0;
+          const active = Number(aria2Status.global?.numActive) || 0;
+          const avgPerConn = active ? Math.round((downloadSpeed / active) * 10) / 10 : 0;
+          return `<strong>Aria2 status:</strong> connected. Download speed: ${speedStr(downloadSpeed)} / Upload: ${speedStr(Number(aria2Status.global?.uploadSpeed) || 0)} / Active tasks: ${active} / Avg per task: ${speedStr(avgPerConn)}`;
+        })();
+    if (statusEl.dataset.lastHtml !== statusText) {
+      statusEl.dataset.lastHtml = statusText;
+      statusEl.innerHTML = statusText;
+    }
+    render(tasks, aria2Status);
+  } finally {
+    loopBusy = false;
   }
-  const tasks = await fetchStatus();
-  render(tasks, aria2Status);
 }
 
 loop();
 setInterval(loop, 1000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) loop();
+});

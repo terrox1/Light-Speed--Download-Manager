@@ -174,7 +174,7 @@ body {
 
 .task-grid {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 16px 24px;
   align-items: center;
 }

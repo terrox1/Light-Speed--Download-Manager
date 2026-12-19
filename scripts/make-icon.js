@@ -146,6 +146,9 @@ ico.writeUInt32LE(22, 18); // dwImageOffset
 Buffer.from(png).copy(ico, 22);
 
 const out = path.join(__dirname, "..", "build", "icon.ico");
+const pngOut = path.join(__dirname, "..", "build", "icon256x256.png");
 fs.mkdirSync(path.dirname(out), { recursive: true });
 fs.writeFileSync(out, ico);
+fs.writeFileSync(pngOut, png);
 console.log("Wrote", out, fs.statSync(out).size, "bytes");
+console.log("Wrote", pngOut, fs.statSync(pngOut).size, "bytes");

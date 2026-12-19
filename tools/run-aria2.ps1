@@ -63,27 +63,17 @@ Write-Host ""
 $restartCount = 0
 $cancelled = $false
 
-# Ctrl+C handler — actually break out of the loop instead of letting the user
-# stare at a "Press Ctrl+C to cancel" message that lies.
-$cancelHandler = {
+$cancelHandler = [ConsoleCancelEventHandler] {
+  param($sender, $eventArgs)
+  $eventArgs.Cancel = $true
   $script:cancelled = $true
-  Write-Host "`nSupervisor cancelled by user. Cleaning up aria2..." -ForegroundColor Yellow
   try {
     Get-Process -Name 'aria2c' -ErrorAction SilentlyContinue |
-      Where-Object { $_.Path -eq $AriaPath } |
+      Where-Object { $_.Path -eq $script:AriaPath } |
       ForEach-Object { Stop-Process -Id $_.Id -Force }
   } catch {}
-  exit 130
 }
-Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action $cancelHandler | Out-Null
-[Console]::TreatControlCAsInput = $false
-$origCancel = [Console]::CancelKeyPress
-[Console]::AddKeyPressHandler({
-  param($k, $key)
-  if ($key.Modifiers -band [ConsoleModifiers]::Control -and $key.KeyChar -eq [char]3) {
-    $script:cancelled = $true
-  }
-}) | Out-Null
+[Console]::add_CancelKeyPress($cancelHandler)
 
 while ($restartCount -lt $MaxRestarts) {
   if ($cancelled) { break }

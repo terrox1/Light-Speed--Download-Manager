@@ -10,12 +10,29 @@ const openMonitorButton = document.getElementById('openMonitor');
 const autoCaptureToggle = document.getElementById('autoCapture');
 const apiBase = 'http://127.0.0.1:3000';
 
-// Auto-capture toggle — persisted so background worker reads the same setting
-chrome.storage.local.get('autoCapture').then(({ autoCapture }) => {
-  if (autoCaptureToggle) autoCaptureToggle.checked = autoCapture !== false;
+// Auto-capture toggle + remembered connection prefs
+chrome.storage.local.get(['autoCapture', 'senderSplit', 'senderMaxConn']).then((stored) => {
+  if (autoCaptureToggle) autoCaptureToggle.checked = stored.autoCapture !== false;
+  const split = Number(stored.senderSplit);
+  if (splitInput && Number.isFinite(split) && split >= 1 && split <= 16) splitInput.value = Math.round(split);
+  const maxConn = Number(stored.senderMaxConn);
+  if (maxConnectionsInput && Number.isFinite(maxConn) && maxConn >= 1 && maxConn <= 16) maxConnectionsInput.value = Math.round(maxConn);
+  urlInput?.focus();
 });
 autoCaptureToggle?.addEventListener('change', () => {
   chrome.storage.local.set({ autoCapture: autoCaptureToggle.checked });
+});
+splitInput?.addEventListener('change', () => {
+  chrome.storage.local.set({ senderSplit: clampInput(splitInput, 1, 16, 16) });
+});
+maxConnectionsInput?.addEventListener('change', () => {
+  chrome.storage.local.set({ senderMaxConn: clampInput(maxConnectionsInput, 1, 16, 16) });
+});
+urlInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    button.click();
+  }
 });
 
 async function getCookieStringForUrl(url) {
@@ -48,7 +65,7 @@ async function sendToFastDL(url, fileName, split, maxConnectionPerServer) {
     const cookieString = await getCookieStringForUrl(url);
     if (cookieString) headers.Cookie = cookieString;
   } catch (error) {
-    // ignore cookie collection failures
+    console.warn('[LSDM] cookie collection failed:', error?.message || error);
   }
 
   const body = { url, headers, split, maxConnectionPerServer };
@@ -61,14 +78,22 @@ async function sendToFastDL(url, fileName, split, maxConnectionPerServer) {
   });
 }
 
+let statusBusy = false;
 async function updateServerStatus() {
+  if (statusBusy) return;
+  statusBusy = true;
   // Fail fast: without a timeout, a hung server leaves the popup stuck on
   // the previous status forever instead of showing "offline".
   const fetchWithTimeout = (u, ms = 3000) => fetch(u, { signal: AbortSignal.timeout(ms) });
   try {
     const response = await fetchWithTimeout(`${apiBase}/api/status`);
-    if (!response.ok) throw new Error('Server not reachable');
-    const data = await response.json();
+    if (!response.ok) {
+      const detail = response.status === 403
+        ? 'LSDM refused the request (HTTP 403 origin check).'
+        : `LSDM server returned HTTP ${response.status}.`;
+      throw new Error(detail);
+    }
+    await response.json().catch(() => []);
     try {
       const aria2Response = await fetchWithTimeout(`${apiBase}/api/aria2/status`);
       const aria2Data = aria2Response.ok ? await aria2Response.json() : { available: false };
@@ -78,20 +103,35 @@ async function updateServerStatus() {
         const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
         let v = dl, i = 0;
         while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-        serverStatus.textContent = `LSDM running · aria2 connected · ${v.toFixed(1)} ${units[i]} · ${active} active`;
+        serverStatus.textContent = 'Online';
+        serverStatus.title = `LSDM running · aria2 connected · ${v.toFixed(1)} ${units[i]} · ${active} active`;
         serverStatus.className = 'info success';
       } else {
-        serverStatus.textContent = 'LSDM server is running. aria2 is not connected.';
+        serverStatus.textContent = 'No aria2';
+        serverStatus.title = 'LSDM server is running, but aria2 is not connected.';
         serverStatus.className = 'info warning';
       }
     } catch (aria2Error) {
-      serverStatus.textContent = 'LSDM server is running. aria2 is not connected.';
+      serverStatus.textContent = 'No aria2';
+      serverStatus.title = 'LSDM server is running, but aria2 is not connected.';
       serverStatus.className = 'info warning';
     }
   } catch (error) {
-    serverStatus.textContent = 'LSDM is offline. Start the local server first.';
+    const detail = error?.message && !/fetch|network|timeout|abort/i.test(error.message)
+      ? error.message
+      : 'LSDM is offline. Start the local server first.';
+    serverStatus.textContent = 'Offline';
+    serverStatus.title = detail;
     serverStatus.className = 'info error';
+  } finally {
+    statusBusy = false;
   }
+}
+
+function clampInput(input, min, max, fallback) {
+  const n = Number(input?.value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
 }
 
 button.addEventListener('click', async () => {
@@ -104,9 +144,19 @@ button.addEventListener('click', async () => {
   }
 
   button.disabled = true;
+  status.textContent = 'Sending…';
+  status.className = 'info';
   try {
-    const response = await sendToFastDL(url, filenameInput.value.trim(), Number(splitInput.value) || 16, Number(maxConnectionsInput.value) || 16);
+    const split = clampInput(splitInput, 1, 16, 16);
+    const maxConn = clampInput(maxConnectionsInput, 1, 16, 16);
+    chrome.storage.local.set({ senderSplit: split, senderMaxConn: maxConn });
+    const response = await sendToFastDL(url, filenameInput.value.trim(), split, maxConn);
     const body = await response.json().catch(() => ({}));
+    if (response.status === 409 && body.existingId) {
+      status.textContent = `Already downloading: ${body.existingId}`;
+      status.className = 'info warning';
+      return;
+    }
     if (!response.ok) {
       throw new Error(body.error || `Server returned ${response.status}`);
     }

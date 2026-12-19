@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" />
   <title>Download File</title>
   <link rel="stylesheet" href="/static/styles.css">
   <style>
@@ -120,8 +121,10 @@
       // make sense for the "Torrents / Magnets" bucket; locking the
       // dropdown prevents users accidentally forcing a magnet into Videos.
       function applyCategoryLock(allowedWhere) {
+        const wanted = String(allowedWhere).split(',').map((s) => s.trim());
         for (const opt of categorySelect.options) {
-          const ok = opt.dataset.allowed?.split(',').includes(allowedWhere);
+          const tokens = (opt.dataset.allowed || '').split(',').map((s) => s.trim());
+          const ok = tokens.some((tok) => wanted.includes(tok));
           opt.disabled = !ok;
           opt.hidden = !ok;
         }
@@ -144,13 +147,14 @@
         splitInput.max = '200';
         splitInput.value = '150';
 
-        // Parse DN (Display Name) from Magnet Query
+        // Parse DN (Display Name) from Magnet Query. URLSearchParams already
+        // percent-decodes once, so decoding again corrupts names with '%'.
         try {
           const params = new URLSearchParams(url.replace(/^magnet:\?/i, ''));
           const dn = params.get('dn');
-          filenameInput.value = dn ? decodeURIComponent(dn) : 'Fetching torrent metadata...';
+          filenameInput.value = dn || '';
         } catch {
-          filenameInput.value = 'BitTorrent Transfer';
+          filenameInput.value = '';
         }
       } else {
         heading.innerHTML = '⚡ Add Direct Download';
@@ -162,10 +166,26 @@
         splitInput.value = '16';
         try {
           const parsed = new URL(url);
-          const name = parsed.pathname.split('/').pop();
-          if (name) filenameInput.value = decodeURIComponent(name);
+          const name = parsed.pathname.split('/').pop() || '';
+          const isHls = /\.m3u8$/i.test(parsed.pathname);
+          if (name) {
+            try {
+              filenameInput.value = decodeURIComponent(name);
+            } catch {
+              filenameInput.value = name;
+            }
+          }
 
-          if (/\.(zip|rar|7z|tar|iso)$/i.test(name)) categorySelect.value = 'Compressed';
+          if (isHls) {
+            // HLS workers fetch independent segments; more sockets = more
+            // aggregate throughput past per-connection CDN throttles.
+            heading.innerHTML = '🎬 Add HLS Stream';
+            splitLabel.textContent = 'Segment Workers';
+            splitInput.min = '2';
+            splitInput.max = '64';
+            splitInput.value = '32';
+            categorySelect.value = 'Videos';
+          } else if (/\.(zip|rar|7z|tar|iso)$/i.test(name)) categorySelect.value = 'Compressed';
           else if (/\.(mp4|mkv|webm|ts|m3u8)$/i.test(name)) categorySelect.value = 'Videos';
           else if (/\.(exe|msi|apk)$/i.test(name)) categorySelect.value = 'Programs';
           else categorySelect.value = 'General';
@@ -179,9 +199,10 @@
 
     document.getElementById('btn-start').addEventListener('click', async () => {
       const url = urlInput.value.trim();
-      const fileName = filenameInput.value.trim();
+      let fileName = filenameInput.value.trim();
+      if (url.startsWith('magnet:?') && !fileName) fileName = '';
       const split = Number(splitInput.value) || 16;
-      const category = categorySelect.value;
+      const category = categorySelect.value || (url.startsWith('magnet:?') ? 'Torrents' : 'General');
 
       // Use the renderer-detected server port instead of hardcoding :3000 so
       // future env overrides (e.g. PORT=4000 npm start) keep working.
@@ -190,13 +211,20 @@
       startBtn.disabled = true;
       startBtn.textContent = 'Sending…';
       try {
-        await fetch(`http://127.0.0.1:${port}/api/download`, {
+        const response = await fetch(`http://127.0.0.1:${port}/api/download`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url, fileName, split, maxConnectionPerServer: split, category })
         });
-      } finally {
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || !result.id) {
+          throw new Error(result.error || `LSDM rejected the download (HTTP ${response.status})`);
+        }
         window.electronAPI.closePrompt();
+      } catch (error) {
+        alert(`Could not start download: ${error.message}`);
+        startBtn.disabled = false;
+        startBtn.textContent = 'Download Now';
       }
     });
   </script>
