@@ -107,9 +107,13 @@ Grab the latest installer from the [**Releases**](https://github.com/terrox1/Lig
 
 **Windows 10/11 (x64)**
 
-1. Download `LSDM Setup <version>.exe`.
+1. Download `LSDM.Setup.<version>.exe`.
 2. Run the installer (custom install directory supported; desktop and Start Menu shortcuts are created).
 3. Launch **LSDM**. aria2 is bundled with the installer.
+
+**macOS (Apple Silicon)** — download `LSDM-<version>-arm64.dmg`, open it, and drag **LSDM** into Applications. First launch: right-click → **Open** (builds are unsigned).
+
+**Linux (x64)** — download `LSDM-<version>.AppImage`, run `chmod +x LSDM-*.AppImage`, then `./LSDM-*.AppImage`. Install `aria2` from your package manager.
 
 > **Note:** Builds are currently unsigned. Windows SmartScreen may show a warning on first launch — choose **More info → Run anyway**.
 
